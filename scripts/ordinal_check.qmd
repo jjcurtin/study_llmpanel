@@ -1,0 +1,551 @@
+---
+title: "Ordinal Sensitivity Check"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Written on 2026-11-17 for the critique in the roadmap ("The outcome is a single
+ordinal item near ceiling"). Not yet rendered on the real data. The ordinal models
+are slow: expect roughly 10 to 30 minutes in total, longer if a model needs a
+second optimizer. Requires the `ordinal` package.
+
+2026-11-17: the first render stopped with "optimizer nlminb failed to converge".
+The second render failed on all three settings tried then. `fit_clmm()` now tries
+ucminf and nlminb with gradient tolerances relaxed from 1e-4 to 1e-2, and then repeats
+them with ratings 1-3 merged into one category. Section 6 reports which
+optimizer each model used and its convergence diagnostics.
+
+## Purpose
+
+Every analysis in the report treats the 1-7 helpfulness rating as an interval
+measure. The mean rating is 5.2, so many ratings sit at 6 or 7. A ceiling can do
+two things: distort differences between conditions, and compress differences
+between people, including how far a stated preference moves a rating. This script
+checks both.
+
+1.  **Rating distribution.** How many ratings, and how many respondents, sit at the
+    top of the scale.
+2.  **Tone and style effects under an ordinal model.** Cumulative link mixed models
+    (`ordinal::clmm`) with the same structure as the linear mixed models in the
+    report. Does the tone order hold, and do the informal advantage and the tone by
+    style interaction keep their sign and significance?
+3.  **Within-person preference slopes under an ordinal model.** The ordinal version
+    of Table 10. Do norms and value affirmation still have the steepest slopes, and
+    are the slopes for the other three tones still about a third as large?
+4.  **Size of individual differences.** Is the person-by-tone variance, relative to
+    rating noise, larger once the ceiling is modeled? If so, the linear analyses
+    understate individual tastes.
+5.  **Noise-corrected share who truly prefer formal.** The critique estimates about
+    9% from the report's numbers. This computes it directly, on both scales.
+
+**How to compare the two scales.** Linear coefficients are in rating points.
+Ordinal coefficients are in log-odds on a latent scale whose residual SD is fixed at
+pi / sqrt(3), about 1.81. Each coefficient is therefore also shown divided by its
+model's residual SD, which puts both on a "per SD of rating noise" scale. Rankings,
+ratios and signs can be compared directly. Absolute sizes are comparable only in
+those standardized units.
+
+## Setup
+
+```{r}
+#| label: Setup
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+
+stopifnot("Install the ordinal package to render this script" =
+            requireNamespace("ordinal", quietly = TRUE))
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+
+# tone_levels and pref_cols are defined in functions_llmpanel.R
+tone_label <- \(x) str_to_sentence(str_replace_all(x, "_", " "))
+latent_sd <- pi / sqrt(3)   # residual SD of the logistic latent scale
+
+panel_long <- format_eda(raw_panel, long = TRUE) |>
+  mutate(subid_f = factor(subid),
+         tone_f = factor(tone, levels = tone_levels),
+         style_f = factor(style, levels = c("formal", "informal")),
+         context_f = factor(context),
+         rating_f = factor(rating_num, levels = 1:7, ordered = TRUE),
+         # Explicit grouping factors: clmm is safest with plain factors
+         subid_tone = interaction(subid_f, tone_f, drop = TRUE),
+         subid_style = interaction(subid_f, style_f, drop = TRUE)) |>
+  drop_na(rating_num)
+
+n_distinct(panel_long$subid)   # expect 424
+nrow(panel_long)               # expect 424 x 30 = 12,720
+```
+
+### Helpers
+
+```{r}
+#| label: Helpers
+# Fixed-effect estimates and their covariance, for lmer or clmm fits
+fixed_parts <- function(m) {
+  if (inherits(m, "clmm")) {
+    b <- m$beta
+    V <- vcov(m)[names(b), names(b)]
+  } else {
+    b <- lme4::fixef(m)
+    V <- as.matrix(vcov(m))
+  }
+  list(b = b, V = V)
+}
+
+# Joint Wald test that every coefficient whose name matches `pattern` is zero
+wald_test <- function(m, pattern) {
+  p <- fixed_parts(m)
+  nm <- str_subset(names(p$b), pattern)
+  b <- p$b[nm]
+  chisq <- as.numeric(t(b) %*% solve(p$V[nm, nm]) %*% b)
+  tibble(terms = length(nm), chisq = chisq,
+         p = pchisq(chisq, df = length(nm), lower.tail = FALSE))
+}
+
+# Estimate and SE of a linear combination of coefficients, given as a named vector
+lin_comb <- function(m, weights) {
+  p <- fixed_parts(m)
+  w <- set_names(numeric(length(p$b)), names(p$b))
+  w[names(weights)] <- weights
+  tibble(estimate = sum(w * p$b), se = sqrt(as.numeric(t(w) %*% p$V %*% w)))
+}
+
+# Fit a clmm, working down a list of settings until one converges.
+#
+# clmm declares failure when the largest absolute gradient exceeds `gradTol`
+# (default 1e-4). With 12,720 ratings the log-likelihood is a sum over many terms, so
+# the gradient at a good optimum can sit just above that bar. The settings therefore
+# try two optimizers and relax gradTol step by step; Section 6 reports the gradient
+# each final fit reached, so a relaxed tolerance stays visible.
+#
+# If every setting fails on the full 1-7 scale, the sparse bottom categories are
+# merged (1-3 become one category) and the list is tried again. A model fitted that
+# way is labelled "collapsed 1-3" in Section 6.
+#
+# Arguments not named by clmm.control go to the optimizer: nlminb takes eval.max and
+# iter.max; ucminf takes maxeval.
+fit_clmm <- function(formula, data, ...) {
+  attempts <- list(
+    `ucminf, gradTol 1e-4` = ordinal::clmm.control(method = "ucminf", maxeval = 20000),
+    `nlminb, gradTol 1e-3` = ordinal::clmm.control(method = "nlminb", gradTol = 1e-3,
+                                         eval.max = 5000, iter.max = 5000),
+    `ucminf, gradTol 1e-3` = ordinal::clmm.control(method = "ucminf", gradTol = 1e-3,
+                                         maxeval = 20000),
+    `nlminb, gradTol 1e-2` = ordinal::clmm.control(method = "nlminb", gradTol = 1e-2,
+                                         eval.max = 10000, iter.max = 10000))
+  responses <- list(
+    "full 1-7" = data,
+    "collapsed 1-3" = data |>
+      mutate(rating_f = factor(pmax(rating_num, 3), levels = 3:7, ordered = TRUE)))
+  errors <- character()
+  for (resp in names(responses)) {
+    for (nm in names(attempts)) {
+      fit <- tryCatch(ordinal::clmm(formula, data = responses[[resp]], link = "logit",
+                                    control = attempts[[nm]], ...),
+                      error = \(e) {
+                        errors <<- c(errors, paste0(resp, ", ", nm, ": ",
+                                                    conditionMessage(e)))
+                        NULL
+                      })
+      if (!is.null(fit)) {
+        fit$optimizer_used <- nm
+        fit$response_used <- resp
+        fit$categories <- as.numeric(levels(responses[[resp]]$rating_f))
+        if (length(errors) > 0) message("Earlier attempts failed:\n",
+                                        paste(errors, collapse = "\n"))
+        return(fit)
+      }
+    }
+  }
+  stop("clmm did not converge with any setting:\n", paste(errors, collapse = "\n"))
+}
+
+# Residual SD: sigma for lmer, the fixed logistic SD for clmm
+resid_sd <- function(m) if (inherits(m, "clmm")) latent_sd else sigma(m)
+
+# Random-effect SDs as a named vector, for lmer or clmm fits
+re_sds <- function(m) {
+  # clmm stores each scalar random effect's SD in m$ST
+  if (inherits(m, "clmm")) return(map_dbl(m$ST, \(x) x[1, 1]))
+  map_dbl(lme4::VarCorr(m), \(x) sqrt(x[1, 1]))
+}
+
+fmt_p <- \(p) if_else(p < .001, "< .001", sub("^0", "", sprintf("%.3f", p)))
+```
+
+# 1. Rating Distribution
+
+```{r}
+#| label: Distribution overall
+panel_long |>
+  count(rating = rating_num) |>
+  mutate(pct = round(100 * n / sum(n), 1), cum_pct_from_top = rev(cumsum(rev(pct))))
+
+panel_long |>
+  ggplot(aes(x = factor(rating_num))) +
+  geom_bar() +
+  labs(x = "Helpfulness rating", y = "Ratings")
+```
+
+```{r}
+#| label: Distribution by tone and style
+# Share of ratings at 6 or 7, and at 7, for each tone and style
+panel_long |>
+  summarise(n = n(),
+            mean = mean(rating_num),
+            pct_6_or_7 = 100 * mean(rating_num >= 6),
+            pct_7 = 100 * mean(rating_num == 7),
+            .by = c(tone, style)) |>
+  arrange(desc(mean)) |>
+  mutate(tone = tone_label(tone), across(where(is.double), \(x) round(x, 2)))
+```
+
+```{r}
+#| label: Respondents near ceiling
+# Per respondent: share of their 30 ratings at 7, and whether their mean is 6.5 or more
+by_person <- panel_long |>
+  summarise(mean_rating = mean(rating_num),
+            share_7 = mean(rating_num == 7),
+            .by = subid)
+
+by_person |>
+  summarise(respondents = n(),
+            pct_mean_6.5_plus = 100 * mean(mean_rating >= 6.5),
+            pct_half_or_more_at_7 = 100 * mean(share_7 >= .5),
+            pct_any_7 = 100 * mean(share_7 > 0),
+            median_share_7 = median(share_7)) |>
+  mutate(across(where(is.double), \(x) round(x, 1)))
+
+# Respondents whose own best tone mean is at the scale maximum cannot show a
+# preference for that tone in their ratings
+panel_long |>
+  summarise(tone_mean = mean(rating_num), .by = c(subid, tone)) |>
+  summarise(any_tone_at_7 = any(tone_mean == 7), .by = subid) |>
+  summarise(pct_with_a_tone_at_7 = round(100 * mean(any_tone_at_7), 1))
+```
+
+# 2. Tone and Style Effects
+
+Both models have random intercepts for respondent and for respondent by tone, as in
+the report's linear mixed models. Message is not a random effect here; Section 3 of
+`robustness_checks.qmd` covers that on the linear scale.
+
+```{r}
+#| label: Tone and style models
+f_int <- ~ tone_f * style_f + context_f + (1 | subid_f) + (1 | subid_tone)
+f_noint <- ~ tone_f + style_f + context_f + (1 | subid_f) + (1 | subid_tone)
+
+lin_int <- lme4::lmer(update(f_int, rating_num ~ .), data = panel_long, REML = FALSE)
+lin_noint <- lme4::lmer(update(f_noint, rating_num ~ .), data = panel_long, REML = FALSE)
+
+ord_int <- fit_clmm(update(f_int, rating_f ~ .), data = panel_long)
+ord_noint <- fit_clmm(update(f_noint, rating_f ~ .), data = panel_long)
+```
+
+## Tests
+
+Likelihood-ratio tests for the tone by style interaction. Joint Wald tests for the
+tone and style main effects in the models without the interaction.
+
+```{r}
+#| label: Tone and style tests
+lrt <- function(m0, m1) {
+  chisq <- as.numeric(2 * (logLik(m1) - logLik(m0)))
+  df <- attr(logLik(m1), "df") - attr(logLik(m0), "df")
+  tibble(terms = df, chisq = chisq, p = pchisq(chisq, df, lower.tail = FALSE))
+}
+
+bind_rows(
+  wald_test(lin_noint, "^tone_f") |> mutate(test = "Tone", scale = "Linear"),
+  wald_test(ord_noint, "^tone_f") |> mutate(test = "Tone", scale = "Ordinal"),
+  wald_test(lin_noint, "^style_f") |> mutate(test = "Style", scale = "Linear"),
+  wald_test(ord_noint, "^style_f") |> mutate(test = "Style", scale = "Ordinal"),
+  lrt(lin_noint, lin_int) |> mutate(test = "Tone x style (LRT)", scale = "Linear"),
+  lrt(ord_noint, ord_int) |> mutate(test = "Tone x style (LRT)", scale = "Ordinal")) |>
+  relocate(test, scale) |>
+  mutate(chisq = round(chisq, 2), p = fmt_p(p))
+```
+
+## Effects on both scales
+
+Each tone's effect is relative to norms, averaged over style and context, from the
+models without the interaction. Standardized values divide by the residual SD.
+
+```{r}
+#| label: Tone and style effects
+effects <- function(m, scale) {
+  p <- fixed_parts(m)
+  tone_terms <- str_subset(names(p$b), "^tone_f")
+  style_term <- str_subset(names(p$b), "^style_f")
+  bind_rows(
+    tibble(effect = c("norms", str_remove(tone_terms, "^tone_f")),
+           estimate = c(0, p$b[tone_terms]),
+           se = c(0, sqrt(diag(p$V)[tone_terms]))),
+    tibble(effect = "informal vs. formal",
+           estimate = p$b[[style_term]], se = sqrt(p$V[style_term, style_term]))) |>
+    mutate(scale = scale, std_estimate = estimate / resid_sd(m))
+}
+
+tone_style_effects <- bind_rows(effects(lin_noint, "Linear"),
+                                effects(ord_noint, "Ordinal"))
+
+tone_style_effects |>
+  select(effect, scale, std_estimate) |>
+  pivot_wider(names_from = scale, values_from = std_estimate) |>
+  mutate(effect = tone_label(effect),
+         ratio_ordinal_to_linear = Ordinal / Linear,
+         across(where(is.double), \(x) round(x, 3)))
+
+# Tone order on each scale (1 = highest)
+tone_style_effects |>
+  filter(effect != "informal vs. formal") |>
+  mutate(rank = min_rank(desc(estimate)), .by = scale) |>
+  select(effect, scale, rank) |>
+  pivot_wider(names_from = scale, values_from = rank) |>
+  mutate(effect = tone_label(effect)) |>
+  arrange(Linear)
+```
+
+## Expected rating for a typical respondent
+
+From the ordinal model, the expected rating (1-7) for each tone and style, at the
+random effects set to zero and averaged over the three contexts. This is the
+ordinal model's version of the tone means, for a respondent of average leniency.
+
+```{r}
+#| label: Expected ratings
+expected_rating <- function(m, newdata) {
+  theta <- m$alpha                                   # 6 thresholds
+  X <- model.matrix(~ tone_f * style_f + context_f, data = newdata)[, -1, drop = FALSE]
+  eta <- as.numeric(X[, names(m$beta), drop = FALSE] %*% m$beta)
+  cum <- plogis(outer(eta, theta, \(e, t) t - e))   # P(Y <= k), k = 1..6
+  probs <- cbind(cum, 1) - cbind(0, cum)             # P(Y = k), k = 1..7
+  as.numeric(probs %*% m$categories)   # 1-7, or 3-7 if the bottom was collapsed
+}
+
+grid <- expand_grid(tone_f = factor(tone_levels, levels = tone_levels),
+                    style_f = factor(c("formal", "informal"), levels = c("formal", "informal")),
+                    context_f = factor(levels(panel_long$context_f),
+                                       levels = levels(panel_long$context_f)))
+grid$expected <- expected_rating(ord_int, grid)
+
+observed <- panel_long |>
+  summarise(observed = mean(rating_num), .by = c(tone_f, style_f))
+
+grid |>
+  summarise(expected = mean(expected), .by = c(tone_f, style_f)) |>
+  left_join(observed, by = c("tone_f", "style_f")) |>
+  mutate(tone = tone_label(as.character(tone_f)), style = style_f, .keep = "unused") |>
+  relocate(tone, style) |>
+  arrange(style, desc(expected)) |>
+  mutate(across(where(is.double), \(x) round(x, 2)))
+```
+
+# 3. Within-Person Preference Slopes
+
+The ordinal version of the model behind Table 10 (`reports/report_prefs.qmd`).
+`pref_dev` is the respondent's preference for the message's tone minus their mean
+preference across the five tones; `pref_mean` is that mean.
+
+```{r}
+#| label: Preference data
+pref_by_tone <- panel_long |>
+  distinct(subid, across(all_of(pref_cols))) |>
+  pivot_longer(-subid, names_to = "tone", names_prefix = "pref_", values_to = "pref")
+
+pref_data <- panel_long |>
+  left_join(pref_by_tone |> rename(pref_own = pref), by = c("subid", "tone")) |>
+  mutate(pref_mean = mean(pref_own, na.rm = TRUE), .by = subid) |>
+  mutate(pref_dev = pref_own - pref_mean) |>
+  drop_na(pref_dev)
+
+nrow(pref_data)
+```
+
+```{r}
+#| label: Preference models
+f_pref <- ~ tone_f * pref_dev + pref_mean + style_f + context_f +
+  (1 | subid_f) + (1 | subid_tone)
+f_pref_common <- ~ tone_f + pref_dev + pref_mean + style_f + context_f +
+  (1 | subid_f) + (1 | subid_tone)
+
+lin_pref <- lme4::lmer(update(f_pref, rating_num ~ .), data = pref_data, REML = FALSE)
+lin_pref_common <- lme4::lmer(update(f_pref_common, rating_num ~ .), data = pref_data,
+                              REML = FALSE)
+ord_pref <- fit_clmm(update(f_pref, rating_f ~ .), data = pref_data)
+ord_pref_common <- fit_clmm(update(f_pref_common, rating_f ~ .), data = pref_data)
+
+# Does the preference slope differ by tone?
+bind_rows(lrt(lin_pref_common, lin_pref) |> mutate(scale = "Linear"),
+          lrt(ord_pref_common, ord_pref) |> mutate(scale = "Ordinal")) |>
+  relocate(scale) |>
+  mutate(chisq = round(chisq, 2), p = fmt_p(p))
+```
+
+```{r}
+#| label: Preference slopes
+# Slope for each tone = pref_dev main effect + that tone's interaction term
+tone_slopes <- function(m, scale) {
+  map(tone_levels, \(t) {
+    w <- c(pref_dev = 1)
+    if (t != tone_levels[1]) w[[paste0("tone_f", t, ":pref_dev")]] <- 1
+    lin_comb(m, w) |> mutate(tone = t)
+  }) |>
+    list_rbind() |>
+    mutate(scale = scale,
+           std_slope = estimate / resid_sd(m),
+           ratio_to_norms = estimate / estimate[tone == "norms"],
+           rank = min_rank(desc(estimate)))
+}
+
+slopes <- bind_rows(tone_slopes(lin_pref, "Linear"), tone_slopes(ord_pref, "Ordinal"))
+
+# Linear slopes should reproduce Table 10 (norms 0.34, value affirmation 0.30,
+# self-efficacy 0.13, acknowledging 0.12, legitimizing 0.10)
+slopes |>
+  mutate(tone = tone_label(tone), ci_low = estimate - 1.96 * se,
+         ci_high = estimate + 1.96 * se) |>
+  select(scale, tone, estimate, ci_low, ci_high, std_slope, ratio_to_norms, rank) |>
+  arrange(scale, rank) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Side by side, standardized
+slopes |>
+  select(tone, scale, std_slope) |>
+  pivot_wider(names_from = scale, values_from = std_slope) |>
+  mutate(tone = tone_label(tone), ratio_ordinal_to_linear = Ordinal / Linear,
+         across(where(is.double), \(x) round(x, 3))) |>
+  arrange(desc(Ordinal))
+
+# Mean preference (general agreement) on both scales
+bind_rows(lin_comb(lin_pref, c(pref_mean = 1)) |>
+            mutate(scale = "Linear", std = estimate / resid_sd(lin_pref)),
+          lin_comb(ord_pref, c(pref_mean = 1)) |>
+            mutate(scale = "Ordinal", std = estimate / resid_sd(ord_pref))) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+**How to read this.** The ceiling concern is that linear slopes understate how much
+preferences matter. If it holds, the standardized ordinal slopes are clearly larger
+than the linear ones (ratio well above 1), especially for tones rated near the top.
+The assignment conclusions depend on the *pattern*: whether norms and value
+affirmation still stand out and the other three remain weak. Compare the ranks and
+`ratio_to_norms` columns.
+
+# 4. Size of Individual Differences
+
+Random-effect SDs from the tone and style models, divided by each model's residual
+SD. The person-by-tone term is the stable individual taste in tone that the
+assignment analyses try to exploit (the report's oracle headroom rests on it).
+
+```{r}
+#| label: Individual differences
+map(list(Linear = lin_noint, Ordinal = ord_noint), \(m) {
+  s <- re_sds(m)
+  tibble(term = names(s), sd = s, sd_over_residual = s / resid_sd(m))
+}) |>
+  list_rbind(names_to = "scale") |>
+  mutate(term = recode(term, "subid_f" = "Respondent",
+                       "subid_tone" = "Respondent x tone")) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Person-by-tone SD relative to the respondent SD: how much of a person's
+# deviation from the average is tone-specific rather than general leniency
+map(list(Linear = lin_noint, Ordinal = ord_noint), \(m) {
+  s <- re_sds(m)
+  tibble(tone_sd_over_person_sd = s[["subid_tone"]] / s[["subid_f"]])
+}) |>
+  list_rbind(names_to = "scale") |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+**How to read this.** If the ordinal ratios are clearly larger, the ceiling has
+compressed individual tastes in the linear analyses, and the oracle headroom of
+about 0.35 points is if anything an underestimate. If they are similar, the
+headroom figures stand.
+
+# 5. Noise-Corrected Share Who Truly Prefer Formal
+
+A respondent-by-style random intercept captures stable individual differences in
+how a person responds to style. With two styles, the SD of each person's true
+informal-minus-formal difference is sqrt(2) times that SD. Assuming true differences
+are normal around the fixed style effect, the share who truly prefer formal is the
+probability that the difference is below zero.
+
+The report says 33% rated formal higher. That count includes rating noise.
+
+```{r}
+#| label: Formal share
+f_style <- ~ tone_f + style_f + context_f +
+  (1 | subid_f) + (1 | subid_tone) + (1 | subid_style)
+
+lin_style <- lme4::lmer(update(f_style, rating_num ~ .), data = panel_long, REML = FALSE)
+ord_style <- fit_clmm(update(f_style, rating_f ~ .), data = panel_long)
+
+formal_share <- function(m, scale) {
+  p <- fixed_parts(m)
+  b <- p$b[[str_subset(names(p$b), "^style_f")]]
+  sd_diff <- sqrt(2) * re_sds(m)[["subid_style"]]
+  tibble(scale = scale, style_effect = b, sd_true_difference = sd_diff,
+         pct_truly_prefer_formal = 100 * pnorm(0, mean = b, sd = sd_diff))
+}
+
+bind_rows(formal_share(lin_style, "Linear"), formal_share(ord_style, "Ordinal")) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Observed share for comparison (includes noise)
+panel_long |>
+  summarise(r = mean(rating_num), .by = c(subid, style)) |>
+  pivot_wider(names_from = style, values_from = r) |>
+  summarise(pct_rated_formal_higher = round(100 * mean(formal > informal), 1),
+            pct_tied = round(100 * mean(formal == informal), 1))
+```
+
+**How to read this.** The report's mixed model in `reports/report_style.qmd` puts the
+respondent-by-style SD at about 0.10 with a different random-effect structure, so
+the linear figure here may differ slightly from the critique's estimate of about 9%.
+If both scales give a share well under the observed 33%, the report should say that
+most of the apparent formal preference is noise.
+
+# 6. Model Diagnostics
+
+Which response coding and optimizer setting each ordinal model needed, its maximum
+absolute gradient (small is good; under about 0.01 is acceptable at this sample size) and the condition number of its Hessian (very large values,
+above about 1e6, mean some parameters are poorly identified).
+
+```{r}
+#| label: Diagnostics
+list(ord_int = ord_int, ord_noint = ord_noint, ord_pref = ord_pref,
+     ord_pref_common = ord_pref_common, ord_style = ord_style) |>
+  imap(\(m, nm) tibble(model = nm, response = m$response_used,
+                       optimizer = m$optimizer_used,
+                       max_gradient = max(abs(m$gradient)),
+                       condition_hessian = m$condHess %||% NA_real_)) |>
+  list_rbind()
+```
+
+# Summary for the Report
+
+Fill in after rendering:
+
+-   Ratings at 6 or 7: ___%; at 7: ___%.
+-   Tone order on the ordinal scale: same as linear / differs at ___.
+-   Informal advantage on the ordinal scale: OR = exp(___), p ___.
+-   Tone by style interaction on the ordinal scale: p = ___.
+-   Preference slopes: pattern holds / changes at ___; ordinal-to-linear ratio ___.
+-   Individual differences: ordinal ratio ___ vs. linear ___.
+-   Share truly preferring formal: ___% (linear), ___% (ordinal).
