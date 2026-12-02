@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "model-order-app",
+      "runtimeExecutable": "C:/Program Files/R/R-4.5.2/bin/Rscript.exe",
+      "runtimeArgs": ["-e", "shiny::runApp('apps/model_order', port = 4321, launch.browser = FALSE)"],
+      "port": 4321
+    }
+  ]
+}

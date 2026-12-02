@@ -1,0 +1,431 @@
+---
+title: "Finalist Tone Assignment Methods"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Created 2026-11-21. A streamlined comparison of the finalist methods, scored held out on
+pooled and informal-only ratings. Shared functions are in
+`functions_assignment.R`; the wider set of candidates is in `methods_candidates.qmd`.
+
+## Purpose
+
+Which of the finalist ways of assigning tones gives the most helpful messages, and who is
+left worse off? Every method except mean-only considers all five tones, acknowledging
+included. The model order method assigns acknowledging only when the model predicts it
+among a person's top three (rarely, about 3% of messages; `methods_candidates.qmd`
+Section 24 shows that excluding it does not help); own order drop 2 assigns it when it is
+among the person's top three preferences.
+
+2026-11-22: own order (the sample's top three tones in the person's preference order) was
+replaced by the model order method, the finalist from `methods_candidates.qmd`
+(Sections 14 to 24), and the baseline changed from an even split of four tones to an even
+split of all five. Later the same day, own order rules (the revised norms rule) was
+replaced by three own order variations over all five tones
+(`methods_candidates.qmd` Section 25). Only the best of them, own order drop 2 with
+tiebreaks, is kept here: plain own order and drop 2 with shared ties scored lower held
+out. A fixed top-three rotation (50/30/20 for everyone) was added as a non-personalized
+comparison at the same split, and a best-case scenario (each person's own top three by
+their actual ratings) as a ceiling.
+
+1.  **Even split**: 20% each to all five tones, for everyone. The "no decision made"
+    baseline: gains and the shares worse off are measured against it.
+2.  **Fixed top 3 (50/30/20)**: `fixed()`. The same rotation for everyone: the three
+    tones with the highest mean ratings among the training respondents get 50/30/20, in
+    that order. No personal information is used, so it shows what personalizing adds at
+    the same split.
+3.  **Own order drop 2 (tiebreak)**: `own_top_three(ties = "sample")`. Exactly three
+    tones: tones are dropped from the bottom of the person's preference order until three
+    remain, and within a tied tier the tone with the lowest training-fold mean rating goes
+    first. Kept ties are also ordered by the training-fold means, so everyone gets exactly
+    50/30/20 in that order.
+4.  **Model order**: `model_order()`. A mixed model fitted on the training respondents'
+    message ratings predicts how each person will rate every tone from their stated
+    preferences (each tone has its own preference slope, on the person's preference
+    minus their mean preference). The top three tones by predicted rating get 50/30/20;
+    tones whose predicted ratings are not significantly different share the weights of
+    the positions they cover.
+5.  **Mean-only**: everyone gets the single tone with the highest mean rating.
+6.  **Best case (own ratings)**: `best_case_top_three()`. Not a usable method: each
+    person's own top three tones by their actual mean ratings get 50/30/20, as if an
+    assignment method were perfect. It reads the ratings it is scored on, so it is the
+    ceiling for any 50/30/20 method. It also gains from rating noise (it picks each
+    person's highest observed means, which are partly luck), so it somewhat overstates
+    what a perfect assignment of true preferences would achieve.
+
+Each method is scored on respondents it never saw: the tones are ranked on training
+respondents only (6 repeats of 5-fold cross-validation).
+
+## Setup
+
+```{r}
+#| label: Setup
+# Load packages and this study's functions, then read the cleaned panel in long format
+# (one row per message rating). The seed makes the folds and bootstrap repeatable.
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+source(here::here("scripts", "functions_assignment.R"))
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+panel_long <- format_eda(raw_panel, long = TRUE)
+
+# Cross-validation and bootstrap settings
+cv_repeats <- 6
+cv_folds <- 5
+n_boot <- 2000
+
+# "Clearly" worse or better off: at least this many points below or above the even split
+harm_threshold <- 0.25
+
+set.seed(102030)
+```
+
+```{r}
+#| label: Data
+# Stated preferences: one row per respondent, in the fixed order used throughout. The
+# methods read `P` (respondent x tone preference matrix).
+prefs <- prep_preferences(panel_long)
+ids <- prefs$ids
+n <- prefs$n
+P <- prefs$P
+
+# Ratings for each style setting: the respondent x tone matrix of mean ratings (M) and
+# the residual SD from a mixed model, used to remove rating noise from the "worse off"
+# shares. prep_style() is in functions_assignment.R.
+style_data <- list(
+  "Pooled styles" = prep_style("both"),
+  "Informal only" = prep_style("informal"))
+
+# Message-level data the model order method fits on, for each style setting
+# (prep_model_data() is in functions_assignment.R)
+model_data <- list(
+  "Pooled styles" = prep_model_data("both"),
+  "Informal only" = prep_model_data("informal"))
+
+map(style_data, \(s) s[c("n_per_tone", "sd_person_tone", "sd_resid")]) |>
+  map(as_tibble) |>
+  list_rbind(names_to = "styles")
+```
+
+# Methods
+
+```{r}
+#| label: Methods
+# own_top_three(), model_order() and fixed() are in functions_assignment.R. Own order
+# drop 2 breaks preference ties with `top`, the tones ranked on each fold's training
+# respondents. The even
+# split gives each of the five tones 20%; fixed top 3 gives 50/30/20 to the training
+# respondents' top three tones by mean rating. The best case reads each style setting's
+# own rating matrix (M), so it is also built per style setting. The model order method fits its model on each
+# style setting's own ratings, so each setting gets its own method list.
+make_methods <- function(md, M) {
+  list(
+    "Even split (five tones)"     = fixed(rep(1 / 5, 5)),
+    "Fixed top 3 (50/30/20)"      = fixed(c(.50, .30, .20)),
+    "Own order drop 2 (tiebreak)" = own_top_three(c(.50, .30, .20), ties = "sample"),
+    "Model order"                 = model_order(c(.50, .30, .20), md),
+    "Mean-only"                   = fixed(1),
+    "Best case (own ratings)"     = best_case_top_three(M, c(.50, .30, .20)))
+}
+methods_by_style <- imap(model_data, \(md, style_nm) make_methods(md, style_data[[style_nm]]$M))
+methods <- methods_by_style[["Pooled styles"]]   # for the method names and the reach table
+baseline <- "Even split (five tones)"
+```
+
+## What each method assigns
+
+With tones ranked on the full sample (pooled styles). `pct_tone_under_20` is the share of
+respondents given at least one tone at under 20% of their messages.
+
+```{r}
+#| label: Reach
+top_full <- names(sort(colMeans(style_data[["Pooled styles"]]$M), decreasing = TRUE))
+top_full
+
+imap(methods, \(f, nm) {
+  # The model order method is fitted on everyone here (train = all respondents)
+  W <- if ("train" %in% names(formals(f))) f(top_full, seq_len(n), train = seq_len(n)) else
+    f(top_full, seq_len(n))
+  least <- apply(W, 1, \(x) min(x[x > 0]))
+  tibble(method = nm,
+         tones_min = min(rowSums(W > 0)),
+         tones_max = max(rowSums(W > 0)),
+         distinct_rotations = n_distinct(apply(W, 1, rotation_label)),
+         pct_receiving_norms = mean(W[, "norms"] > 0),
+         least_seen_share = min(least),
+         most_seen_share = max(W),
+         pct_tone_under_20 = mean(least < .20 - 1e-9))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+# Held-Out Scores
+
+For each respondent and method, the **gain** is their expected rating under the method
+minus their expected rating under the even split. Columns:
+
+-   `held_out_mean`: mean expected rating.
+-   `gain`: mean gain over the even split.
+-   `sd_gain`: how much the gain truly varies between people, after removing rating
+    noise (using the mixed model's residual SD).
+-   `pct_worse`: estimated share of people whose true expected rating is below the even
+    split; `pct_clearly`: at least `harm_threshold` points below. `pct_better` and
+    `pct_clearly_better` are the same above the even split. These assume true gains are
+    roughly normal.
+-   `pct_worse_raw`: share with an observed gain below zero (not noise-corrected).
+
+```{r}
+#| label: Evaluate
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+# evaluate_methods() is in functions_assignment.R: held-out weights and expected ratings.
+# It gives the model order method each fold's training rows, so its model is fitted on
+# the training respondents only.
+evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(methods_by_style[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Gain over the even split, with the rating noise in each respondent's gain removed from
+# its spread. The noise variance of a gain is sd_resid^2 / messages per tone times the sum
+# of squared differences between the method's weights and the even split's.
+metrics_vs_even <- function(e, nm) {
+  g <- e$values[, nm] - e$values[, baseline]   # each respondent's gain
+  W_diff <- e$weights[[nm]] - e$weights[[baseline]]
+  noise_var <- e$sd_resid^2 / e$n_per_tone * rowSums(W_diff^2)
+  true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+  tibble(held_out_mean = mean(e$values[, nm]),
+         gain = mean(g),
+         sd_gain = true_sd,
+         pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+         pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd),
+         pct_better = if (true_sd == 0) NA_real_ else 1 - pnorm(0, mean(g), true_sd),
+         pct_clearly_better = if (true_sd == 0) NA_real_ else 1 - pnorm(harm_threshold, mean(g), true_sd),
+         pct_worse_raw = if (nm == baseline) NA_real_ else mean(g < 0))
+}
+
+results <- imap(evaluated, \(e, style_nm) {
+  map(set_names(names(methods)), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind()
+
+results |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## Pooled vs. informal, side by side
+
+```{r}
+#| label: Side by Side
+results |>
+  select(styles, method, held_out_mean, gain, pct_worse) |>
+  pivot_wider(names_from = styles, values_from = c(held_out_mean, gain, pct_worse),
+              names_glue = "{.value}_{styles}") |>
+  rename_with(\(x) str_replace_all(str_to_lower(x), " ", "_")) |>
+  arrange(desc(held_out_mean_pooled_styles)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## How close to the ceiling?
+
+The best case above reads the ratings it is scored on, so it gains from rating noise: it
+picks each person's highest observed tone means, which are partly luck (more so for
+informal only, where each tone mean rests on 3 messages instead of 6). A noise-free
+ceiling comes from the mixed model in `prep_style()`, as in `methods_candidates.qmd`
+Section 4: simulated people get the sample's tone means plus a stable personal deviation
+for each tone (normal, SD `sd_person_tone`), and their true top three tones get 50/30/20.
+This is what a perfect 50/30/20 assignment would achieve if the model's picture of
+person-by-tone differences is right.
+
+`captured_noise_free` is each method's gain over the even split as a share of the
+noise-free ceiling's gain; `captured_in_sample` uses the in-sample best case instead.
+
+```{r}
+#| label: Ceiling
+# Its own seed, so the simulation does not shift the bootstrap draws below
+n_sim <- 100000
+noise_free <- withr::with_seed(102030, imap(style_data, \(s, style_nm) {
+  mu <- colMeans(s$M)
+  true_values <- matrix(rnorm(n_sim * length(mu), 0, s$sd_person_tone), ncol = length(mu)) +
+    matrix(mu, nrow = n_sim, ncol = length(mu), byrow = TRUE)
+  top3 <- t(apply(true_values, 1, sort, decreasing = TRUE))[, 1:3]
+  tibble(styles = style_nm, even_split = mean(mu),
+         noise_free_ceiling = mean(top3 %*% c(.50, .30, .20)))
+}) |> list_rbind())
+
+results |>
+  left_join(noise_free, by = "styles") |>
+  mutate(in_sample_ceiling = held_out_mean[method == "Best case (own ratings)"], .by = styles) |>
+  filter(method != baseline) |>
+  transmute(styles, method, held_out_mean, gain,
+            noise_free_ceiling, in_sample_ceiling,
+            captured_noise_free = gain / (noise_free_ceiling - even_split),
+            captured_in_sample = gain / (in_sample_ceiling - even_split)) |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## Distribution of expected ratings
+
+Each respondent's held-out expected rating under each method, stacked vertically in the
+style of `compare_methods()` (`functions_llmpanel.R`): the red line is the mean and the
+shaded band is the mean ± 1 SD. One figure per style setting.
+
+The plots also show the best fixed rotation: the same weights for everyone on the
+sample's top three tones, choosing among the fixed splits that meet the variety standard
+in `methods_candidates.qmd` (at least three tones, none under 20%). The best is the one
+with the highest held-out mean, chosen separately for each style setting, scored on the
+same folds as the finalists. Top-four rotations are left out because the sample's fourth
+tone is acknowledging.
+
+```{r}
+#| label: Best Fixed Rotation
+fixed_candidates <- list(
+  "Fixed 60/20/20" = fixed(c(.60, .20, .20)),
+  "Fixed 50/30/20" = fixed(c(.50, .30, .20)),
+  "Fixed 50/25/25" = fixed(c(.50, .25, .25)),
+  "Fixed 40/40/20" = fixed(c(.40, .40, .20)),
+  "Fixed 40/30/30" = fixed(c(.40, .30, .30)),
+  "Fixed equal thirds" = fixed(rep(1 / 3, 3)))
+
+# Held-out expected ratings for each fixed rotation (no random draws: the folds are reused)
+fixed_values <- map(style_data, \(s) evaluate_methods(fixed_candidates, s$M, folds, cv_repeats)$values)
+
+map(fixed_values, \(v) tibble(method = colnames(v), held_out_mean = colMeans(v))) |>
+  list_rbind(names_to = "styles") |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(best = held_out_mean == max(held_out_mean), .by = styles) |>
+  mutate(held_out_mean = round(held_out_mean, 3))
+
+best_fixed <- map_chr(fixed_values, \(v) names(which.max(colMeans(v))))
+best_fixed
+```
+
+```{r}
+#| label: Rating Distributions
+#| fig-width: 9
+#| fig-height: 15
+iwalk(evaluated, \(e, style_nm) {
+  fixed_nm <- paste0("Best fixed: ", str_remove(best_fixed[[style_nm]], "^Fixed "))
+  scored <- setdiff(names(methods), baseline)
+  plot_methods <- c(baseline, fixed_nm, scored)
+  method_fills <- set_names(c("grey60", "grey35", "slategray4", "steelblue", "forestgreen",
+                              "darkorange", "goldenrod"), plot_methods)
+
+  ratings <- as_tibble(e$values[, c(baseline, scored)]) |>
+    mutate(!!fixed_nm := fixed_values[[style_nm]][, best_fixed[[style_nm]]],
+           subid = ids) |>
+    pivot_longer(-subid, names_to = "method", values_to = "rating") |>
+    mutate(method = factor(method, levels = plot_methods))
+
+  stats <- ratings |>
+    summarise(mean = mean(rating), sd = sd(rating), .by = method) |>
+    arrange(method) |>
+    mutate(label = paste0("Mean = ", round(mean, 2), "\nSD = ", round(sd, 2)))
+
+  gaps <- stats |>
+    filter(method != baseline) |>
+    mutate(gap = mean - stats$mean[stats$method == baseline])
+  gap_text <- paste0(gaps$method, " ", sprintf("%+.2f", gaps$gap), collapse = "; ")
+
+  p <- ratings |>
+    ggplot(aes(x = rating, fill = method)) +
+    geom_rect(data = stats, inherit.aes = FALSE,
+              aes(xmin = mean - sd, xmax = mean + sd, ymin = -Inf, ymax = Inf),
+              fill = "firebrick", alpha = 0.12) +
+    geom_histogram(binwidth = 0.25, boundary = 1, color = "white", show.legend = FALSE) +
+    geom_vline(data = stats, aes(xintercept = mean), color = "firebrick", linewidth = 0.8) +
+    geom_text(data = stats, inherit.aes = FALSE, aes(label = label),
+              x = 0.8, y = Inf, hjust = 0, vjust = 1.3) +
+    facet_grid(rows = vars(method)) +
+    scale_fill_manual(values = method_fills) +
+    scale_x_continuous(breaks = 1:7) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    coord_cartesian(xlim = c(0.75, 7.25)) +
+    labs(x = "Held-out expected mean message rating", y = "Respondents",
+         title = paste0("Expected rating by assignment method (", str_to_lower(style_nm), ")"),
+         subtitle = paste0("Mean difference vs. even split (five tones): ", gap_text,
+                           "\nShaded band = mean ± 1 SD"))
+  print(p)
+})
+```
+
+# Paired Comparisons
+
+Every respondent is scored under every method, so differences are paired. Each row is
+`a` minus `b`, with a 95% respondent bootstrap interval.
+
+```{r}
+#| label: Paired Differences
+method_pairs <- combn(names(methods), 2, simplify = FALSE)
+
+paired <- imap(evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(method_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           dz = mean(d) / sd(d))
+  }) |> list_rbind()
+}) |>
+  list_rbind()
+
+paired |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+```{r}
+#| label: Paired Plot
+#| fig-width: 10
+#| fig-height: 7
+# Forest plot of the paired differences, one panel per style setting
+paired |>
+  mutate(pair = fct_rev(fct_inorder(paste(a, "-", b)))) |>
+  ggplot(aes(x = diff, y = pair)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = ci_low, xmax = ci_high)) +
+  facet_wrap(~styles) +
+  labs(x = "Difference in held-out mean rating (95% bootstrap interval)", y = NULL)
+```
+
+# Trade-off
+
+Higher is better on the x-axis, lower is better on the y-axis.
+
+```{r}
+#| label: Trade-off Plot
+#| fig-width: 10
+#| fig-height: 5
+results |>
+  filter(method != baseline) |>
+  ggplot(aes(x = held_out_mean, y = pct_worse, label = method)) +
+  geom_point(size = 2) +
+  geom_text(vjust = -0.8, size = 3) +
+  facet_wrap(~styles, scales = "free_x") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Held-out mean helpfulness",
+       y = "Estimated share worse off than the even split")
+```

@@ -20,6 +20,10 @@ unchanged apart from object names that would otherwise clash, and each section t
 draws random numbers re-sets the seed so its results match the original script exactly.
 Not yet rendered on the real data.
 
+2026-11-22: Sections 14 to 23 (the model order method and its tests) moved here from
+`model_order_methods.qmd`. They add roughly an hour to a full render (many mixed-model
+and GLMnet fits).
+
 ## Purpose
 
 Feeds Section 7.9 of the capstone write-up (candidate methods under the variety
@@ -36,6 +40,44 @@ standard), plus the stricter-exclusion check in Section 7.11.
 6.  **Fairness**: who benefits under each method, with tests (Table 22).
 7.  **Selection stability**, a **normality check** for the "worse off" metric, and
     **stricter exclusion**.
+8.  **Revised norms rule** (added 2026-11-21, Section 13): own order over four tones
+    with set handling of bottom-tier ties, in two tie versions and several weight
+    splits, scored held out against the current lead.
+9.  **Model order method** (added 2026-11-22, Sections 14 to 23): a mixed model fitted
+    in each training fold predicts each person's tone ratings from their preferences;
+    the top three tones get 50/30/20. Held-out comparison, model extensions,
+    demographics, a GLMnet competitor, learning curves, slope pooling, preference
+    scaling, survey-order slopes, context-specific rotations, weight-split tuning, and
+    the finalist with acknowledging excluded (Section 24). Section 14 also shows, for
+    the full-sample fit, which pairwise comparisons drive the tiers and how often tones
+    tie.
+10. **Own order variations** (added 2026-11-22, Section 25): plain own order over all
+    five tones, and own order drop 2 with tied kept tones sharing or broken by the
+    training-fold means, scored against the model order finalist.
+11. **Training on one survey order** (added 2026-11-22, Section 26): the model order
+    finalist trained on prefs-first or prefs-second respondents only, against training
+    on everyone and a size-matched random half.
+12. **Personalized style** (added 2026-11-22, Section 27): model order that also chooses
+    each person's style (one style for every tone in their rotation), against informal
+    messages for everyone.
+13. **Early feedback** (added 2026-11-22, Section 28): model order updated with each
+    held-out person's ratings of five informal messages (one per tone, one context),
+    scored on their ratings in the other contexts.
+14. **Upsampling underrepresented groups** (added 2026-11-23, Section 29): the
+    demographic models (and the finalist) refitted on training folds rebalanced across
+    the sex x ethnicity x orientation cells by duplication or SMOTE, overall and by group.
+15. **Tier cutoff** (added 2026-11-23, Section 30): the model order finalist with no
+    tiers, alpha = .10, .05, a Tukey-level cutoff and .001, scored held out.
+16. **Non-linear preference slopes** (added 2026-11-23, Section 31): the finalist with
+    asymmetric (hinge), quadratic (shared and per tone) and spline preference slopes,
+    tested on the full sample and scored held out.
+17. **No random effects** (added 2026-11-23, Section 32): the finalist's fixed part
+    fitted by ordinary least squares, with and without demographics, with OLS or
+    respondent-clustered standard errors for the tiers.
+18. **Who is worse off** (added 2026-11-23, Section 33): the respondents the finalist
+    leaves worse off than an even rotation, the rotations they got against their own
+    highest-rated tones, and whether any demographic group or survey order is
+    over-represented among them.
 
 ## The Variety Standard
 
@@ -83,8 +125,8 @@ min_share <- 0.20
 # fewest people worse off than an even rotation.
 margin <- 0.03
 
-# "Clearly worse off": a true expected rating at least this far below what the
-# person would get from an even rotation of all five tones
+# "Clearly" worse or better off: a true expected rating at least this far below (or
+# above) what the person would get from an even rotation of all five tones
 harm_threshold <- 0.25
 
 # Held-out scoring: repeated k-fold over respondents
@@ -1342,3 +1384,3212 @@ imap(refine_evaluated, \(e, style_nm) {
   mutate(across(where(is.double), \(x) round(x, 3))) |>
   print(width = Inf)
 ```
+
+
+# 13. Revised Norms Rule
+
+Added 2026-11-21. The revised rule is `own_order_rules()` in `functions_assignment.R`.
+It is own order over four tones (norms, legitimizing, self efficacy, value affirmation;
+acknowledging is never assigned): the person's top three get the weights in their own
+preference order, and a tone alone in their bottom tier gets nothing. Ties in the bottom
+tier have set handling:
+
+-   norms and legitimizing tied at the bottom: four tones, the tied pair splitting the
+    third weight (50/30/10/10 for 50/30/20);
+-   self efficacy and value affirmation tied at the bottom: the same four-tone split;
+-   norms tied at the bottom with self efficacy and/or value affirmation: drop norms;
+-   legitimizing tied at the bottom with self efficacy and/or value affirmation: drop
+    legitimizing;
+-   norms, legitimizing and self efficacy or value affirmation tied at the bottom: that
+    self efficacy / value affirmation tone moves up a tier, and norms and legitimizing
+    split the third weight.
+
+Two versions differ only in other ties (above the bottom tier, or among the three tones
+left after a drop), including straightliners on these four tones:
+
+-   **Even**: tied tones split their weights; all four tied gives 25% each.
+-   **Sample**: tied tones are ordered by the training sample's ranking; all four tied
+    gives the weights to the sample's top three of the four.
+
+Each version is scored with six weight splits, to find the best split held out. The
+current lead (own order + norms, tier rule) and fixed rotations are scored alongside.
+The four-tone splits give some people a tone under 20%, so these methods do not meet
+the variety standard in Section 2; the variety check below shows how far below.
+
+```{r}
+#| label: Revised Norms Methods
+# Re-set the seed so this section's folds and bootstraps do not depend on anything above
+set.seed(102030)
+n_boot <- 1000
+
+revised_splits <- list("50/30/20" = c(.50, .30, .20), "40/40/20" = c(.40, .40, .20),
+                       "60/20/20" = c(.60, .20, .20), "50/25/25" = c(.50, .25, .25),
+                       "40/30/30" = c(.40, .30, .30), "equal" = rep(1 / 3, 3))
+
+revised_methods <- c(
+  list("Mean-only"                         = fixed(1),
+       "Fixed 50/30/20"                    = fixed(c(.50, .30, .20)),
+       "Fixed 40/40/20"                    = fixed(c(.40, .40, .20)),
+       "Uniform (all five)"                = fixed(rep(1 / 5, 5)),
+       "Current lead (own order + norms)"  = own_order(c(.50, .30, .20), norms = "tier"),
+       "Current lead, sample tiebreak"     =
+         own_order(c(.50, .30, .20), norms = "tier", ties = "sample")),
+  imap(revised_splits, \(w, nm) own_order_rules(w, ties = "share")) |>
+    set_names(paste0("Revised, even ties, ", names(revised_splits))),
+  imap(revised_splits, \(w, nm) own_order_rules(w, ties = "sample")) |>
+    set_names(paste0("Revised, sample ties, ", names(revised_splits))))
+revised_new <- str_subset(names(revised_methods), "^Revised")
+current_lead <- "Current lead (own order + norms)"
+
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+revised_evaluated <- map(style_data, \(s) {
+  c(evaluate_methods(revised_methods, s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+```
+
+## Reach and variety
+
+```{r}
+#| label: Revised Norms Reach
+# Tones ranked on the full sample (pooled styles), as in the Section 2 variety check
+top_full <- names(sort(colMeans(style_data[["Pooled styles"]]$M), decreasing = TRUE))
+W_lead <- revised_methods[[current_lead]](top_full, seq_len(n))
+
+map(set_names(c(current_lead, revised_new)), \(nm) {
+  W <- revised_methods[[nm]](top_full, seq_len(n))
+  least <- apply(W, 1, \(x) min(x[x > 0]))
+  tibble(pct_receiving_norms = mean(W[, "norms"] > 0),
+         pct_four_tones = mean(rowSums(W > 0) == 4),
+         pct_tone_under_20 = mean(least < .20 - 1e-9),
+         least_seen_share = min(least),
+         most_seen_share = max(W),
+         pct_changed_from_lead = mean(rowSums(abs(W - W_lead)) > 1e-9))
+}) |>
+  list_rbind(names_to = "method") |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## Held-out performance
+
+Mean, gain over an even rotation, SD of true gains and the noise-corrected shares worse
+off, as in Section 3. `diff_vs_lead` is the paired difference from the current lead,
+with a 95% respondent bootstrap interval. `rank` orders all methods by held-out mean
+within each style setting.
+
+```{r}
+#| label: Revised Norms Results
+revised_results <- imap(revised_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(set_names(names(revised_methods)), \(nm) {
+    m <- method_metrics(e, nm, e$sd_resid, e$n_per_tone, harm_threshold)
+    d <- e$values[, nm] - e$values[, current_lead]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(held_out_mean = m[["mean"]], gain = m[["gain"]], sd_gain = m[["sd_gain"]],
+           pct_worse = m[["pct_worse"]], pct_clearly = m[["pct_clearly"]],
+           diff_vs_lead = mean(d),
+           diff_low = quantile(boot_d, .025), diff_high = quantile(boot_d, .975))
+  }) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1,
+           rank = min_rank(desc(held_out_mean)))
+}) |>
+  list_rbind()
+
+revised_results |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## Best split for each tie version
+
+The weight split with the highest held-out mean, for each tie version and style
+setting, next to the current lead.
+
+```{r}
+#| label: Revised Norms Best Split
+revised_results |>
+  filter(str_starts(method, "Revised")) |>
+  mutate(ties = if_else(str_detect(method, "even ties"), "even", "sample"),
+         split = str_remove(method, "^Revised, (even|sample) ties, ")) |>
+  slice_max(held_out_mean, n = 1, by = c(styles, ties)) |>
+  select(styles, ties, split, held_out_mean, pct_worse, diff_vs_lead, diff_low, diff_high) |>
+  bind_rows(revised_results |>
+              filter(method == current_lead) |>
+              transmute(styles, ties = "current lead", split = "50/30/20", held_out_mean,
+                        pct_worse, diff_vs_lead, diff_low, diff_high)) |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 14. Model Order Method
+
+Added 2026-11-22, moved here from `model_order_methods.qmd` (now in `scripts/archive/`).
+Sections 14 to 24 hold the method, its held-out comparison, and every extension and
+tuning run tested on it. The code is unchanged apart from object and chunk names that
+would otherwise clash with earlier sections; each section that draws random numbers
+re-sets the seed, so the results match the earlier script. The finalist is the
+preference-only model order method at 50/30/20 (drop 2); none of the extensions in
+Sections 16 to 22 beat it held out, and Section 23 shows the weight-split trade-off
+behind keeping 50/30/20.
+
+The model order method replaces hand-written preference rules with a model fitted inside
+each training fold:
+
+1.  A mixed model, fitted on every message rating from the training respondents,
+    predicts how a respondent will rate each of the five tones from their stated
+    preferences (relative to their own mean preference), and optionally their
+    demographics.
+2.  For a held-out respondent, tones are ordered by predicted rating and grouped into
+    tiers: walking down the order, a tone joins the current tier unless its predicted
+    rating is significantly below the tier's top tone (two-sided, alpha = .05, using the
+    contrast's standard error from the model).
+3.  The drop always happens: only the top tones by predicted rating are kept (three for
+    drop 2, four for drop 1), even if a dropped tone is not significantly below a kept
+    one. Weights go by position, and kept tones in the same tier share the weights of the
+    positions they cover.
+
+Four versions:
+
+| Method | Model | Weights by position |
+|---|---|---|
+| Model order, drop 2 | preferences | 50 / 30 / 20 (the bottom two positions get nothing) |
+| Model order, drop 1 | preferences | 50 / 30 / 10 / 10 (the bottom position gets nothing) |
+| Model order + demographics, drop 2 | preferences and demographics | 50 / 30 / 20 |
+| Model order + demographics, drop 1 | preferences and demographics | 50 / 30 / 10 / 10 |
+
+So drop 2 always gives exactly three tones and drop 1 exactly four. Under drop 2, sharing
+only ever happens among the three kept tones (e.g. 40/40/20 or 50/25/25), so no tone
+falls under 20%; under drop 1, the 10% positions are under 20% by design. The demographics are the set used in `prereg_models_glmnet.qmd`
+(age, sex, orientation, ethnicity, minority status, education, income), each interacting
+with tone.
+
+For reference, the even split of all five tones (the baseline for gains), mean-only, and
+own order top 3 (the sample's top three tones weighted 50/30/20 by the respondent's own
+preference order, ties broken by the sample) are scored alongside.
+
+```{r}
+#| label: Model Order Data
+# Message-level data the model order method fits on, for each style setting
+# (prep_model_data() is in functions_assignment.R). Sections 14 to 23 use 2,000
+# bootstrap resamples, as in model_order_methods.qmd.
+n_boot <- 2000
+model_data <- list("Pooled styles" = prep_model_data("both"),
+                   "Informal only" = prep_model_data("informal"))
+```
+
+## Methods
+
+```{r}
+#| label: Methods
+# The method list for one style setting. model_order() fits its model on that setting's
+# ratings, so each setting gets its own list.
+make_methods <- function(md) {
+  list(
+    "Model order, drop 2"                = model_order(c(.50, .30, .20), md),
+    "Model order, drop 1"                = model_order(c(.50, .30, .10, .10), md),
+    "Model order + demographics, drop 2" = model_order(c(.50, .30, .20), md, demographics = TRUE),
+    "Model order + demographics, drop 1" = model_order(c(.50, .30, .10, .10), md, demographics = TRUE),
+    "Own order top 3"                    = own_order(c(.50, .30, .20), ties = "sample"),
+    "Mean-only"                          = fixed(1),
+    "Even split (all five)"              = fixed(rep(1 / 5, 5)))
+}
+methods_by_style <- map(model_data, make_methods)
+model_methods <- str_subset(names(methods_by_style[[1]]), "^Model order")
+baseline <- "Even split (all five)"
+```
+
+## The fitted model (full sample)
+
+The pooled-styles model fitted on everyone, to show what the method learns. The tone
+slopes are how much a tone's rating rises per point of preference above the respondent's
+own mean preference. The likelihood-ratio test asks whether the tone x demographic terms
+improve the fit.
+
+```{r}
+#| label: Full Sample Model
+md <- model_data[["Pooled styles"]]
+m_pref <- lme4::lmer(rating_num ~ tone * pref_dev + pref_mean + context + style +
+                       (1 | subid) + (1 | subid:tone), data = md, REML = FALSE)
+dem_block <- "(dem_age + dem_sex + dem_orientation + dem_ethnicity + dem_minority + dem_edu + dem_income_10k)"
+m_dem <- update(m_pref, as.formula(paste(". ~ . + tone *", dem_block)))
+
+emmeans::emtrends(m_pref, ~ tone, var = "pref_dev")
+anova(m_pref, m_dem)
+```
+
+## What each method assigns
+
+With every respondent's assignment built from the full-sample model (and tones ranked on
+the full sample for the reference methods). `pct_tone_under_20` is the share of
+respondents given at least one tone at under 20% of their messages.
+
+```{r}
+#| label: Reach
+M_pooled <- style_data[["Pooled styles"]]$M
+top_full <- names(sort(colMeans(M_pooled), decreasing = TRUE))
+assign_full <- function(f) {
+  if ("train" %in% names(formals(f))) f(top_full, seq_len(n), train = seq_len(n)) else f(top_full, seq_len(n))
+}
+
+imap(methods_by_style[["Pooled styles"]], \(f, nm) {
+  W <- assign_full(f)
+  least <- apply(W, 1, \(x) min(x[x > 0]))
+  shares <- set_names(as.list(colMeans(W)), paste0("share_", tone_levels))
+  tibble(method = nm,
+         tones_min = min(rowSums(W > 0)),
+         tones_max = max(rowSums(W > 0)),
+         distinct_rotations = n_distinct(apply(W, 1, rotation_label)),
+         most_seen_share = max(W),
+         pct_tone_under_20 = mean(least < .20 - 1e-9),
+         !!!shares)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## How neatly do tones split into tiers? (full sample)
+
+Added 2026-11-23. The finalist (informal ratings, preferences only, 50/30/20 with tiers)
+fitted to every respondent, to show which pairwise comparisons drive the sorting and how
+often tones separate cleanly. This describes the fitted model, not held-out performance.
+
+-   **Equal preferences**: a respondent who rates all five tones the same, so only the
+    tone means order the tones. All ten pairwise contrasts are shown, with the four the
+    tier walk actually tests marked (`tested`): each tone is compared only with the top
+    tone of its current tier.
+-   **Every respondent**: the tier pattern among the three kept tones (which sets the
+    split: 50/30/20, 40/40/20, 50/25/25 or 33/33/33), how often the third kept tone is
+    tied with the dropped fourth, and how many tiers the five tones form.
+
+```{r}
+#| label: Tier Structure
+md_tier <- model_data[["Informal only"]]
+m_tier <- lme4::lmer(rating_num ~ tone * pref_dev + pref_mean + context + (1 | subid) +
+                       (1 | subid:tone),
+                     data = md_tier, control = lme4::lmerControl(calc.derivs = FALSE))
+beta_tier <- lme4::fixef(m_tier)
+V_tier <- as.matrix(vcov(m_tier))
+
+# Preference slope for each tone (rating change per point of preference above the
+# respondent's own mean)
+emmeans::emtrends(m_tier, ~ tone, var = "pref_dev")
+
+# Equal preferences: predicted rating of each tone (pref_mean at the sample mean, the
+# first context, as model_order() predicts), and every pairwise contrast
+flat_rows <- tibble(tone = factor(tone_levels, levels = tone_levels), pref_dev = 0,
+                    pref_mean = mean(rowMeans(P)),
+                    context = factor(levels(md_tier$context)[1], levels = levels(md_tier$context)))
+X_flat <- model.matrix(~ tone * pref_dev + pref_mean + context, flat_rows)[, names(beta_tier)]
+rownames(X_flat) <- tone_levels
+pred_flat <- drop(X_flat %*% beta_tier)
+tibble(tone = tone_levels, predicted = pred_flat,
+       se = sqrt(diag(X_flat %*% V_tier %*% t(X_flat)))) |>
+  arrange(desc(predicted)) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# The tier walk at equal preferences: the comparisons it tests and the tiers it forms
+ord_flat <- names(sort(pred_flat, decreasing = TRUE))
+tier_top <- ord_flat[1]; tier_flat <- set_names(1L, tier_top); tested <- character()
+for (tn in ord_flat[-1]) {
+  cv <- X_flat[tier_top, ] - X_flat[tn, ]
+  z <- (pred_flat[tier_top] - pred_flat[tn]) / sqrt(drop(t(cv) %*% V_tier %*% cv))
+  tested <- c(tested, paste(sort(c(tier_top, tn)), collapse = " vs "))
+  if (z > qnorm(.975)) {
+    tier_flat[tn] <- max(tier_flat) + 1L; tier_top <- tn
+  } else tier_flat[tn] <- tier_flat[tier_top]
+}
+tier_flat
+
+combn(ord_flat, 2, simplify = FALSE) |>
+  map(\(pr) {
+    cv <- X_flat[pr[1], ] - X_flat[pr[2], ]
+    d <- pred_flat[pr[1]] - pred_flat[pr[2]]
+    se <- sqrt(drop(t(cv) %*% V_tier %*% cv))
+    tibble(higher = pr[1], lower = pr[2], diff = d, se = se, z = d / se,
+           significant = abs(d / se) > qnorm(.975),
+           tested = paste(sort(pr), collapse = " vs ") %in% tested,
+           same_tier = tier_flat[pr[1]] == tier_flat[pr[2]])
+  }) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+
+# Every respondent, with the full-sample fit (model_order() with train = everyone)
+top_inf <- names(sort(colMeans(style_data[["Informal only"]]$M), decreasing = TRUE))
+r_tier <- model_order(c(.50, .30, .20), md_tier)(top_inf, seq_len(n), train = seq_len(n),
+                                                  ranks = TRUE)
+tier_people <- map(seq_len(n), \(i) {
+  ord <- order(-r_tier$pred[i, ])
+  t5 <- r_tier$tier[i, ord]
+  tibble(pattern = case_when(t5[1] == t5[3] ~ "All three tied (33/33/33)",
+                             t5[1] == t5[2] ~ "Top two tied (40/40/20)",
+                             t5[2] == t5[3] ~ "2nd + 3rd tied (50/25/25)",
+                             .default = "No ties (50/30/20)"),
+         cut_tie = t5[3] == t5[4],
+         n_tiers = n_distinct(t5),
+         structure = paste(rle(t5)$lengths, collapse = "-"))
+}) |>
+  list_rbind()
+
+count(tier_people, pattern) |> mutate(pct = round(n / sum(n), 3))
+tibble(pct_third_tied_with_dropped_fourth = round(mean(tier_people$cut_tie), 3))
+count(tier_people, n_tiers) |> mutate(pct = round(n / sum(n), 3))
+count(tier_people, structure, sort = TRUE) |> mutate(pct = round(n / sum(n), 3))
+
+# Share of respondents with each tone in their top three
+round(colMeans(t(apply(r_tier$pred, 1, \(p) rank(-p) <= 3))), 3)
+```
+
+Results when added:
+
+-   **Tones do not split neatly, even at equal preferences.** Self-efficacy (5.47) and
+    value affirmation (5.43) are tied at the top (z = 0.8) and clearly above the rest.
+    Below them is a chain: norms is not significantly different from legitimizing
+    (z = 1.4) or acknowledging (z = 1.6), but those two differ (z = 3.1). Comparing each
+    tone with its tier's top resolves the chain into {self-efficacy, value affirmation},
+    {legitimizing, norms}, {acknowledging}, a 40/40/20 split. Norms is tied with the kept
+    legitimizing but still dropped.
+-   **Across respondents, ties are the norm.** 76% have a tie among their kept three:
+    the top two tied for 50% (40/40/20), second and third for 20% (50/25/25), all three
+    for 7%. Only 24% get 50/30/20. For 48% the third kept tone is tied with the dropped
+    fourth, so the fixed drop decides who gets in. Most respondents get three (54%) or
+    four (37%) tiers; 6% get five. The equal-preferences shape (2-2-1) is the most common
+    (31%).
+-   **Preferences move some tones more than others.** The preference slopes are clearly
+    positive for norms (0.35), value affirmation (0.28) and acknowledging (0.15) and near
+    zero for self-efficacy and legitimizing (0.06). Self-efficacy is in nearly everyone's
+    top three (99.5%); norms reaches it for 31%.
+
+# 15. Model Order: Held-Out Scores
+
+For each respondent and method, the **gain** is their expected rating under the method
+minus their rating under the even split of all five tones. `pct_worse` and `pct_clearly`
+are the estimated shares of people whose true expected rating is below the even split (at
+all, and by at least `harm_threshold`), with rating noise removed using the mixed model's
+residual SD; `pct_better` and `pct_clearly_better` are the same for above the even split.
+`pct_worse_raw` is the uncorrected share below.
+
+```{r}
+#| label: Model Order Evaluate
+# Re-set the seed so these folds match model_order_methods.qmd (the first draw after the seed)
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+# evaluate_methods() (functions_assignment.R) gives model_order() methods the training
+# rows, so each fold's model is fitted on that fold's training respondents only
+mo_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(methods_by_style[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+metrics_vs_even <- function(e, nm) {
+  g <- e$values[, nm] - e$values[, baseline]   # each respondent's gain
+  W_diff <- e$weights[[nm]] - e$weights[[baseline]]
+  noise_var <- e$sd_resid^2 / e$n_per_tone * rowSums(W_diff^2)
+  true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+  tibble(held_out_mean = mean(e$values[, nm]),
+         gain = mean(g),
+         sd_gain = true_sd,
+         pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+         pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd),
+         pct_better = if (true_sd == 0) NA_real_ else 1 - pnorm(0, mean(g), true_sd),
+         pct_clearly_better = if (true_sd == 0) NA_real_ else 1 - pnorm(harm_threshold, mean(g), true_sd),
+         pct_worse_raw = if (nm == baseline) NA_real_ else mean(g < 0))
+}
+
+mo_results <- imap(mo_evaluated, \(e, style_nm) {
+  map(set_names(names(methods_by_style[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind()
+
+mo_results |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## Pooled vs. informal, side by side
+
+```{r}
+#| label: Model Order Side by Side
+mo_results |>
+  select(styles, method, held_out_mean, gain, pct_worse) |>
+  pivot_wider(names_from = styles, values_from = c(held_out_mean, gain, pct_worse),
+              names_glue = "{.value}_{styles}") |>
+  rename_with(\(x) str_replace_all(str_to_lower(x), " ", "_")) |>
+  arrange(desc(held_out_mean_pooled_styles)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## Paired comparisons
+
+Every respondent is scored under every method, so differences are paired. Each row is
+`a` minus `b`, with a 95% respondent bootstrap interval.
+
+-   Demographics vs. none, at each number of tones dropped
+-   Drop 1 vs. drop 2, with and without demographics
+-   Each model order version vs. own order top 3 and vs. mean-only
+
+```{r}
+#| label: Paired Differences
+method_pairs <- c(
+  list(c("Model order + demographics, drop 2", "Model order, drop 2"),
+       c("Model order + demographics, drop 1", "Model order, drop 1"),
+       c("Model order, drop 1", "Model order, drop 2"),
+       c("Model order + demographics, drop 1", "Model order + demographics, drop 2")),
+  map(model_methods, \(m) c(m, "Own order top 3")),
+  map(model_methods, \(m) c(m, "Mean-only")))
+
+mo_paired <- imap(mo_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(method_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           dz = mean(d) / sd(d))
+  }) |> list_rbind()
+}) |>
+  list_rbind()
+
+mo_paired |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+```{r}
+#| label: Paired Plot
+#| fig-width: 11
+#| fig-height: 7
+# Forest plot of the mo_paired differences, one panel per style setting
+mo_paired |>
+  mutate(pair = fct_rev(fct_inorder(paste(a, "-", b)))) |>
+  ggplot(aes(x = diff, y = pair)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = ci_low, xmax = ci_high)) +
+  facet_wrap(~styles) +
+  labs(x = "Difference in held-out mean rating (95% bootstrap interval)", y = NULL)
+```
+
+## Distribution of expected ratings
+
+Each respondent's held-out expected rating under each method, stacked vertically in the
+style of `compare_methods()` (`functions_llmpanel.R`): the red line is the mean and the
+shaded band is the mean ± 1 SD. One figure per style setting.
+
+```{r}
+#| label: Rating Distributions
+#| fig-width: 9
+#| fig-height: 13
+plot_methods <- c(baseline, "Own order top 3", model_methods, "Mean-only")
+method_fills <- set_names(c("grey60", "steelblue", "#1D9E75", "#0F6E56", "#7F77DD", "#534AB7",
+                            "darkorange"), plot_methods)
+
+iwalk(mo_evaluated, \(e, style_nm) {
+  ratings <- as_tibble(e$values[, plot_methods]) |>
+    mutate(subid = ids) |>
+    pivot_longer(-subid, names_to = "method", values_to = "rating") |>
+    mutate(method = factor(method, levels = plot_methods))
+
+  stats <- ratings |>
+    summarise(mean = mean(rating), sd = sd(rating), .by = method) |>
+    arrange(method) |>
+    mutate(label = paste0("Mean = ", round(mean, 2), "\nSD = ", round(sd, 2)))
+
+  p <- ratings |>
+    ggplot(aes(x = rating, fill = method)) +
+    geom_rect(data = stats, inherit.aes = FALSE,
+              aes(xmin = mean - sd, xmax = mean + sd, ymin = -Inf, ymax = Inf),
+              fill = "firebrick", alpha = 0.12) +
+    geom_histogram(binwidth = 0.25, boundary = 1, color = "white", show.legend = FALSE) +
+    geom_vline(data = stats, aes(xintercept = mean), color = "firebrick", linewidth = 0.8) +
+    geom_text(data = stats, inherit.aes = FALSE, aes(label = label),
+              x = 0.8, y = Inf, hjust = 0, vjust = 1.3) +
+    facet_grid(rows = vars(method)) +
+    scale_fill_manual(values = method_fills) +
+    scale_x_continuous(breaks = 1:7) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    coord_cartesian(xlim = c(0.75, 7.25)) +
+    theme(strip.text.y = element_text(angle = 0)) +
+    labs(x = "Held-out expected mean message rating", y = "Respondents",
+         title = paste0("Expected rating by assignment method (", str_to_lower(style_nm), ")"),
+         subtitle = "Shaded band = mean ± 1 SD")
+  print(p)
+})
+```
+
+# 16. Model Order: Model Extensions
+
+Two additions to the preference model, each tried on its own (added 2026-11-22). A term
+can only change the assignment if it changes which tone a respondent is predicted to rate
+higher; terms that shift every tone equally cancel in the gaps.
+
+-   **+ tone x mean preference** (`tone:pref_mean`, 4 terms): lets the tone gaps depend on
+    a respondent's general tendency to agree (people who rate every tone high may also
+    rate the tones more alike).
+-   **+ top-tier effect** (`tone * pref_top`, 5 terms): `pref_top` is 1 when the tone is
+    in the respondent's top preference tier (ties count). This adds a separate jump for
+    a top-tier tone on top of the linear preference effect, in case the preference signal
+    is concentrated at the top of the scale.
+
+Each is scored at drop 2 and drop 1 on the same folds as above, against the model order
+method without them. The full-sample likelihood-ratio tests are for context only: in the
+demographics comparison a significant full-sample test did not carry over to held-out
+respondents.
+
+```{r}
+#| label: Extension Full Sample
+# Full-sample fit of each extension (pooled styles), compared with the base model
+md <- model_data[["Pooled styles"]]
+m_pref_mean <- update(m_pref, . ~ . + tone:pref_mean)
+m_pref_top <- update(m_pref, . ~ . + tone * pref_top)
+anova(m_pref, m_pref_mean)
+anova(m_pref, m_pref_top)
+
+# The extra top-tier jump for each tone (points of rating), with 95% intervals
+emmeans::emtrends(m_pref_top, ~ tone, var = "pref_top")
+```
+
+```{r}
+#| label: Extension Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+extension_methods <- imap(model_data, \(md, style_nm) list(
+  "Model order, drop 2"                    = model_order(c(.50, .30, .20), md),
+  "+ tone x mean preference, drop 2"       = model_order(c(.50, .30, .20), md, extra_terms = "tone:pref_mean"),
+  "+ top-tier effect, drop 2"              = model_order(c(.50, .30, .20), md, extra_terms = "tone * pref_top"),
+  "Model order, drop 1"                    = model_order(c(.50, .30, .10, .10), md),
+  "+ tone x mean preference, drop 1"       = model_order(c(.50, .30, .10, .10), md, extra_terms = "tone:pref_mean"),
+  "+ top-tier effect, drop 1"              = model_order(c(.50, .30, .10, .10), md, extra_terms = "tone * pref_top"),
+  "Even split (all five)"                  = fixed(rep(1 / 5, 5))))
+
+extension_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(extension_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+imap(extension_evaluated, \(e, style_nm) {
+  map(set_names(names(extension_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Each extension minus the model without it, at the same drop, with 95% respondent
+bootstrap intervals:
+
+```{r}
+#| label: Extension Paired
+extension_pairs <- list(
+  c("+ tone x mean preference, drop 2", "Model order, drop 2"),
+  c("+ top-tier effect, drop 2", "Model order, drop 2"),
+  c("+ tone x mean preference, drop 1", "Model order, drop 1"),
+  c("+ top-tier effect, drop 1", "Model order, drop 1"))
+
+imap(extension_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(extension_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_rotation_changed = mean(rowSums(abs(e$weights[[pr[1]]] - e$weights[[pr[2]]])) > 1e-9))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 17. Model Order: GLMnet Competitor
+
+Added 2026-11-22. The winning configuration from `prereg_models_glmnet.qmd` (the
+Preferences model) as an assignment method, `glmnet_order()` in `functions_assignment.R`:
+
+-   **Features**: tone x style, the demographics with their tone and style interactions,
+    all five preference scores with every preference x tone interaction (so a preference
+    for one tone can affect the predicted rating of every tone), and formality preference
+    with its style interaction. Style terms are left out for informal-only ratings.
+-   **Fitting**: refitted on each training fold. alpha = 1 (lasso, chosen in 22 of 30
+    outer folds in the preregistered analysis); lambda is re-tuned in each training fold
+    by 5-fold inner cross-validation on mean absolute error, with inner folds grouped by
+    respondent.
+-   **Assignment**: each held-out respondent's rating of every tone is predicted for the
+    informal style, and the top tones by predicted rating are kept in strict order (50/30/20
+    for drop 2, 50/30/10/10 for drop 1). Penalized estimates have no standard errors, so
+    there are no significance tiers.
+-   **No-demographics version**: the same model without the demographic block and its
+    interactions, leaving tone (x style), the preference scores with every preference x
+    tone interaction, and formality preference.
+
+To separate the two ways it differs from the model order method, the mixed model is also
+scored with a strict predicted order (**model order, no tiers**):
+
+-   GLMnet order vs. model order, no tiers: which model predicts the tone order better.
+-   Model order, no tiers vs. model order: what the significance tiers add.
+
+```{r}
+#| label: GLMnet Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+glmnet_methods <- imap(model_data, \(md, style_nm) list(
+  "GLMnet order, drop 2"           = glmnet_order(c(.50, .30, .20), md),
+  "GLMnet order, drop 1"           = glmnet_order(c(.50, .30, .10, .10), md),
+  "GLMnet order, no demographics, drop 2" = glmnet_order(c(.50, .30, .20), md, demographics = FALSE),
+  "GLMnet order, no demographics, drop 1" = glmnet_order(c(.50, .30, .10, .10), md, demographics = FALSE),
+  "Model order, no tiers, drop 2"  = model_order(c(.50, .30, .20), md, tiers = FALSE),
+  "Model order, no tiers, drop 1"  = model_order(c(.50, .30, .10, .10), md, tiers = FALSE),
+  "Model order, drop 2"            = model_order(c(.50, .30, .20), md),
+  "Model order, drop 1"            = model_order(c(.50, .30, .10, .10), md),
+  "Own order top 3"                = own_order(c(.50, .30, .20), ties = "sample"),
+  "Mean-only"                      = fixed(1),
+  "Even split (all five)"          = fixed(rep(1 / 5, 5))))
+
+glmnet_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(glmnet_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+imap(glmnet_evaluated, \(e, style_nm) {
+  map(set_names(names(glmnet_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+
+# Penalty chosen by the inner cross-validation in each training fold
+keys <- str_subset(ls(model_order_cache), "^glmnet")
+tibble(key = keys,
+       styles = if_else(str_detect(keys, "^glmnet_TRUE"), "Pooled styles", "Informal only"),
+       demographics = str_detect(keys, "_TRUE "),
+       lambda = map_dbl(keys, \(k) model_order_cache[[k]]$lambda),
+       features = map_int(keys, \(k) length(model_order_cache[[k]]$cols)),
+       nonzero = map_int(keys, \(k) sum(as.numeric(coef(model_order_cache[[k]]$fit, s = "lambda.min"))[-1] != 0))) |>
+  summarise(folds = n(), features = first(features), lambda_median = median(lambda),
+            lambda_min = min(lambda), lambda_max = max(lambda), nonzero_median = median(nonzero),
+            .by = c(styles, demographics))
+```
+
+Paired differences, with 95% respondent bootstrap intervals:
+
+```{r}
+#| label: GLMnet Paired
+glmnet_pairs <- list(
+  c("GLMnet order, no demographics, drop 2", "GLMnet order, drop 2"),
+  c("GLMnet order, no demographics, drop 1", "GLMnet order, drop 1"),
+  c("GLMnet order, no demographics, drop 2", "Model order, no tiers, drop 2"),
+  c("GLMnet order, no demographics, drop 1", "Model order, no tiers, drop 1"),
+  c("GLMnet order, drop 2", "Model order, no tiers, drop 2"),
+  c("GLMnet order, drop 1", "Model order, no tiers, drop 1"),
+  c("Model order, drop 2", "Model order, no tiers, drop 2"),
+  c("Model order, drop 1", "Model order, no tiers, drop 1"),
+  c("GLMnet order, drop 2", "Model order, drop 2"),
+  c("GLMnet order, drop 2", "Own order top 3"),
+  c("GLMnet order, drop 2", "Mean-only"))
+
+imap(glmnet_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(glmnet_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+# 18. Model Order: Learning Curve
+
+Added 2026-11-22. Is GLMnet held back by the sample size? Within each of the 30 training
+folds, the models are retrained on a random 50%, 65%, 80% and 100% of the training
+respondents and always scored on the same held-out respondents. If the richer GLMnet
+models are limited by sample size, their gap from the simple mixed model should shrink as
+the training set grows; if the gap stays flat, their extra terms do not carry useful
+signal for ordering tones at any size we can test.
+
+The same question is asked of the mixed model: does adding demographics to it start to
+pay off as the training set grows? Two versions are compared with the preference-only
+mixed model:
+
+-   **Model order + demographics**: the fixed tone x demographic terms (35 terms).
+-   **Model order + shrunk demographics**: a random deviation for each demographic cell
+    (sex x ethnicity x orientation, 8 cells) and tone, `(1 | cell_tone)`. Each cell's tone
+    pattern is pulled toward the overall pattern in proportion to how little data the
+    cell has, and fully if the cells do not differ. Age, education and income are left
+    out of this version, since they are numeric.
+
+All methods keep three tones (drop 2). One subsample is drawn per fold and size (the 30
+folds supply the replication).
+
+```{r}
+#| label: Learning Curve Run
+# Re-set the seed: the folds are the same as above (the first draw after the seed), then
+# one subsample of each training fold is drawn for each size
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+train_fracs <- c(.50, .65, .80, 1)
+subsamples <- map(folds, \(test) {
+  train <- setdiff(seq_len(n), test)
+  map(train_fracs, \(f) if (f == 1) train else sort(sample(train, round(f * length(train)))))
+})
+
+lc_methods <- imap(model_data, \(md, style_nm) list(
+  "Model order"                    = model_order(c(.50, .30, .20), md),
+  "GLMnet"                         = glmnet_order(c(.50, .30, .20), md),
+  "GLMnet, no demographics"        = glmnet_order(c(.50, .30, .20), md, demographics = FALSE),
+  "Model order + demographics"     = model_order(c(.50, .30, .20), md, demographics = TRUE),
+  "Model order + shrunk demographics" = model_order(c(.50, .30, .20), md, demographics = "shrunk")))
+
+# Held-out expected rating for each respondent, method and training size (weights are
+# averaged over the repeats in which the respondent was held out, as in evaluate_methods())
+lc_values <- imap(style_data, \(s, style_nm) {
+  meths <- lc_methods[[style_nm]]
+  W <- map(train_fracs, \(f) map(meths, \(x) matrix(0, n, length(tone_levels),
+                                                    dimnames = list(NULL, tone_levels))))
+  for (k in seq_along(folds)) {
+    test <- folds[[k]]
+    for (j in seq_along(train_fracs)) {
+      tr <- subsamples[[k]][[j]]
+      top <- names(sort(colMeans(s$M[tr, , drop = FALSE]), decreasing = TRUE))
+      for (nm in names(meths)) {
+        W[[j]][[nm]][test, ] <- W[[j]][[nm]][test, ] + meths[[nm]](top, test, train = tr) / cv_repeats
+      }
+    }
+  }
+  map(W, \(Wj) sapply(Wj, \(w) rowSums(w * s$M)))
+})
+
+train_n <- round(train_fracs * median(map_int(folds, \(t) n - length(t))))
+```
+
+## Results
+
+Each method's held-out mean at each training size, and each method's paired difference
+from the preference-only mixed model at the same size (95% respondent bootstrap interval).
+
+```{r}
+#| label: Learning Curve Results
+lc_results <- imap(lc_values, \(vals, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  imap(vals, \(v, j) {
+    means <- tibble(method = colnames(v), held_out_mean = colMeans(v))
+    gaps <- map(setdiff(colnames(v), "Model order"), \(g) {
+      d <- v[, g] - v[, "Model order"]
+      boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+      tibble(method = g, diff_vs_model_order = mean(d),
+             ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+    }) |> list_rbind()
+    means |> left_join(gaps, by = "method") |>
+      mutate(styles = style_nm, train_frac = train_fracs[j], train_n = train_n[j], .before = 1)
+  }) |> list_rbind()
+}) |> list_rbind()
+
+lc_results |>
+  mutate(across(c(held_out_mean, diff_vs_model_order, ci_low, ci_high), \(x) round(x, 3))) |>
+  arrange(styles, method, train_frac) |>
+  print(n = Inf, width = Inf)
+
+# Linear trend of each GLMnet's gap across training sizes (points of rating per 100
+# respondents), and where that trend would reach zero. The extrapolation is a rough guide
+# only: four sizes, and the trend need not stay linear.
+lc_results |>
+  filter(method != "Model order") |>
+  summarise(slope_per_100 = 100 * coef(lm(diff_vs_model_order ~ train_n))[[2]],
+            gap_at_full = diff_vs_model_order[train_frac == 1],
+            .by = c(styles, method)) |>
+  mutate(n_where_gap_reaches_0 = if_else(slope_per_100 > 0,
+                                         max(train_n) - 100 * gap_at_full / slope_per_100,
+                                         NA_real_)) |>
+  mutate(across(where(is.double), \(x) round(x, 4)))
+```
+
+```{r}
+#| label: Learning Curve Plot
+#| fig-width: 11
+#| fig-height: 5
+# Learning curve: each GLMnet's held-out difference from the mixed model (95% intervals)
+# against the number of training respondents. Above zero would mean GLMnet assigns better.
+lc_results |>
+  filter(str_starts(method, "GLMnet")) |>
+  ggplot(aes(x = train_n, y = diff_vs_model_order, color = method, fill = method)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  facet_wrap(~styles) +
+  scale_color_manual(values = c("GLMnet" = "#534AB7", "GLMnet, no demographics" = "#1D9E75")) +
+  scale_fill_manual(values = c("GLMnet" = "#534AB7", "GLMnet, no demographics" = "#1D9E75")) +
+  labs(x = "Training respondents per fold", y = "Held-out mean minus model order",
+       color = NULL, fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: Learning Curve Mixed Plot
+#| fig-width: 11
+#| fig-height: 5
+# Learning curve for the mixed model: each demographic version's held-out difference from
+# the preference-only mixed model (95% intervals). Above zero would mean demographics help.
+lc_results |>
+  filter(str_starts(method, "Model order \\+")) |>
+  ggplot(aes(x = train_n, y = diff_vs_model_order, color = method, fill = method)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  facet_wrap(~styles) +
+  scale_color_manual(values = c("Model order + demographics" = "#D85A30",
+                                "Model order + shrunk demographics" = "#BA7517")) +
+  scale_fill_manual(values = c("Model order + demographics" = "#D85A30",
+                               "Model order + shrunk demographics" = "#BA7517")) +
+  labs(x = "Training respondents per fold", y = "Held-out mean minus model order",
+       color = NULL, fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: Learning Curve Means Plot
+#| fig-width: 11
+#| fig-height: 5
+# Held-out mean helpfulness of every method against training size
+lc_results |>
+  ggplot(aes(x = train_n, y = held_out_mean, color = method)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  facet_wrap(~styles, scales = "free_y") +
+  scale_color_manual(values = c("Model order" = "grey30", "GLMnet" = "#534AB7",
+                                "GLMnet, no demographics" = "#1D9E75",
+                                "Model order + demographics" = "#D85A30",
+                                "Model order + shrunk demographics" = "#BA7517")) +
+  labs(x = "Training respondents per fold", y = "Held-out mean helpfulness", color = NULL) +
+  theme(legend.position = "bottom")
+```
+
+# 19. Model Order: Slope Pooling
+
+Added 2026-11-22. The five tones' preference slopes are estimated separately, and three
+of them (legitimizing, self efficacy, acknowledging) look alike on the full sample.
+Pooling similar slopes could tighten the predictions, but any pooling has to be decided
+by each training fold alone, so two versions are tried (`slopes` in `model_order()`):
+
+-   **Grouped slopes**: in each training fold, tones whose slopes are not significantly
+    below the top slope of their group (two-sided, alpha = .05) are grouped, and the model
+    is refitted with one shared slope per group. Each fold makes its own grouping.
+-   **Shrunk slopes**: in each training fold, each slope is pulled toward the
+    precision-weighted mean slope by empirical Bayes, by tau^2 / (tau^2 + se^2), where
+    tau^2 is the fold's estimate of how much the true slopes differ. No threshold or
+    hard grouping.
+
+Both are compared with separate slopes, at drop 2 and drop 1, on the same folds.
+
+```{r}
+#| label: Slope Pooling Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+pool_methods <- imap(model_data, \(md, style_nm) list(
+  "Separate slopes, drop 2" = model_order(c(.50, .30, .20), md),
+  "Grouped slopes, drop 2"  = model_order(c(.50, .30, .20), md, slopes = "grouped"),
+  "Shrunk slopes, drop 2"   = model_order(c(.50, .30, .20), md, slopes = "shrunk"),
+  "Separate slopes, drop 1" = model_order(c(.50, .30, .10, .10), md),
+  "Grouped slopes, drop 1"  = model_order(c(.50, .30, .10, .10), md, slopes = "grouped"),
+  "Shrunk slopes, drop 1"   = model_order(c(.50, .30, .10, .10), md, slopes = "shrunk"),
+  "Even split (all five)"   = fixed(rep(1 / 5, 5))))
+
+pool_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(pool_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+imap(pool_evaluated, \(e, style_nm) {
+  map(set_names(names(pool_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+
+# Slope groups chosen across training folds (tones listed by group; | separates groups)
+group_keys <- str_subset(ls(model_order_cache), " grouped$")
+tibble(styles = if_else(str_detect(group_keys, "^FALSE_TRUE"), "Pooled styles", "Informal only"),
+       grouping = map_chr(group_keys, \(k) {
+         g <- model_order_cache[[k]]$groups
+         split(names(g), g) |> map_chr(\(x) paste(sort(x), collapse = ", ")) |> paste(collapse = " | ")
+       })) |>
+  count(styles, grouping, sort = TRUE)
+```
+
+Each pooled version minus separate slopes at the same drop, with 95% respondent
+bootstrap intervals and the share of respondents whose rotation changed:
+
+```{r}
+#| label: Slope Pooling Paired
+pool_pairs <- list(c("Grouped slopes, drop 2", "Separate slopes, drop 2"),
+                   c("Shrunk slopes, drop 2", "Separate slopes, drop 2"),
+                   c("Grouped slopes, drop 1", "Separate slopes, drop 1"),
+                   c("Shrunk slopes, drop 1", "Separate slopes, drop 1"))
+
+imap(pool_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(pool_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_rotation_changed = mean(rowSums(abs(e$weights[[pr[1]]] - e$weights[[pr[2]]])) > 1e-9))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 20. Model Order: Within-Person Preference Scaling
+
+Added 2026-11-22. The model's preference predictor is each tone's preference minus the
+respondent's mean preference. That treats a 2-point gap the same whether a respondent
+spreads their answers over the whole 1-7 scale or uses only 5-7. Two alternatives take
+its place in the same model (`pref_measure` in `model_order()`; `pref_measures()` in
+`functions_assignment.R`):
+
+-   **Standardized**: the deviation divided by the respondent's SD across the five tones,
+    so every respondent's preferences are on a common spread.
+-   **Rank**: the tone's rank among the respondent's five (ties averaged), centred to run
+    from -2 to 2. Only the order of preferences counts, not the size of the gaps.
+
+Straightliners get 0 on all three measures. Each version is scored at drop 2 and drop 1
+on the same folds. The full-sample fits are compared by AIC first (same data and number
+of parameters, so a lower AIC is a better fit); as before, a better full-sample fit need
+not carry over to held-out assignments.
+
+```{r}
+#| label: Scaling Full Sample
+md <- model_data[["Pooled styles"]]
+f_scale <- \(x) as.formula(paste("rating_num ~ tone *", x,
+                                 "+ pref_mean + context + style + (1 | subid) + (1 | subid:tone)"))
+scale_fits <- map(c(deviation = "pref_dev", standardized = "pref_z", rank = "pref_rank"),
+                  \(x) lme4::lmer(f_scale(x), data = md, REML = FALSE))
+tibble(measure = names(scale_fits),
+       logLik = map_dbl(scale_fits, \(m) as.numeric(logLik(m))),
+       AIC = map_dbl(scale_fits, AIC)) |>
+  mutate(AIC_vs_deviation = AIC - AIC[measure == "deviation"]) |>
+  mutate(across(where(is.double), \(x) round(x, 1)))
+```
+
+```{r}
+#| label: Scaling Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+scale_methods <- imap(model_data, \(md, style_nm) list(
+  "Deviation, drop 2"    = model_order(c(.50, .30, .20), md),
+  "Standardized, drop 2" = model_order(c(.50, .30, .20), md, pref_measure = "standardized"),
+  "Rank, drop 2"         = model_order(c(.50, .30, .20), md, pref_measure = "rank"),
+  "Deviation, drop 1"    = model_order(c(.50, .30, .10, .10), md),
+  "Standardized, drop 1" = model_order(c(.50, .30, .10, .10), md, pref_measure = "standardized"),
+  "Rank, drop 1"         = model_order(c(.50, .30, .10, .10), md, pref_measure = "rank"),
+  "Even split (all five)" = fixed(rep(1 / 5, 5))))
+
+scale_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(scale_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+imap(scale_evaluated, \(e, style_nm) {
+  map(set_names(names(scale_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Each alternative minus the deviation measure at the same drop, with 95% respondent
+bootstrap intervals and the share of respondents whose rotation changed:
+
+```{r}
+#| label: Scaling Paired
+scale_pairs <- list(c("Standardized, drop 2", "Deviation, drop 2"),
+                    c("Rank, drop 2", "Deviation, drop 2"),
+                    c("Standardized, drop 1", "Deviation, drop 1"),
+                    c("Rank, drop 1", "Deviation, drop 1"))
+
+imap(scale_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(scale_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_rotation_changed = mean(rowSums(abs(e$weights[[pr[1]]] - e$weights[[pr[2]]])) > 1e-9))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 21. Model Order: Survey-Order Slopes
+
+Added 2026-11-22. Half the respondents did the preferences survey before rating the
+messages, half after. A deployed system always has the preferences first: people complete
+the survey and only later receive messages. Here the model is fitted with tone x
+preference x survey order, so the tone means and preference slopes can differ by order
+(`order_slopes` in `model_order()`), and every held-out respondent is predicted as if the
+preferences survey came first. Survey order is used only to fit the model.
+
+Results are shown for all held-out respondents and separately for those who actually did
+the preferences survey first, the group closest to deployment. A caution: if the
+preferences-first slopes are stronger partly because people rated messages to match
+preferences they had just stated, a model built on them may personalize more than real use
+(with days between survey and messages) would justify.
+
+```{r}
+#| label: Order Data
+# Survey order per respondent, added to the message-level data. format_eda() drops these
+# columns, so they come from the raw panel.
+survey_order <- raw_panel |>
+  transmute(subid, pref_order = factor(if_else(tone_order < message_order, "prefs_first", "messages_first"),
+                                       levels = c("prefs_first", "messages_first")))
+count(survey_order, pref_order)
+model_data_order <- map(model_data, \(md) left_join(md, survey_order, by = "subid"))
+stopifnot(!anyNA(model_data_order[[1]]$pref_order))
+prefs_first_rows <- which(ids %in% survey_order$subid[survey_order$pref_order == "prefs_first"])
+
+# Full-sample preference slopes by survey order (pooled styles)
+m_order <- lme4::lmer(rating_num ~ tone * pref_dev * pref_order + pref_mean + context + style +
+                        (1 | subid) + (1 | subid:tone), data = model_data_order[["Pooled styles"]],
+                      REML = FALSE)
+anova(update(m_order, . ~ . - tone:pref_dev:pref_order - pref_dev:pref_order - tone:pref_order), m_order)
+emmeans::emtrends(m_order, ~ tone | pref_order, var = "pref_dev")
+```
+
+```{r}
+#| label: Order Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+order_methods <- imap(model_data_order, \(md, style_nm) list(
+  "Model order, drop 2"               = model_order(c(.50, .30, .20), md),
+  "Survey-order slopes, drop 2"       = model_order(c(.50, .30, .20), md, order_slopes = TRUE),
+  "Model order, drop 1"               = model_order(c(.50, .30, .10, .10), md),
+  "Survey-order slopes, drop 1"       = model_order(c(.50, .30, .10, .10), md, order_slopes = TRUE),
+  "Even split (all five)"             = fixed(rep(1 / 5, 5))))
+
+order_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(order_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out mean for everyone and for each survey-order group
+imap(order_evaluated, \(e, style_nm) {
+  map(set_names(names(order_methods[[style_nm]])), \(nm) {
+    v <- e$values[, nm]
+    tibble(all = mean(v), prefs_first = mean(v[prefs_first_rows]),
+           messages_first = mean(v[-prefs_first_rows]),
+           pct_worse_all = metrics_vs_even(e, nm)$pct_worse)
+  }) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+Survey-order slopes minus the plain model at the same drop, for everyone and each group,
+with 95% respondent bootstrap intervals:
+
+```{r}
+#| label: Order Paired
+order_pairs <- list(c("Survey-order slopes, drop 2", "Model order, drop 2"),
+                    c("Survey-order slopes, drop 1", "Model order, drop 1"))
+order_groups <- list(all = seq_len(n), prefs_first = prefs_first_rows,
+               messages_first = setdiff(seq_len(n), prefs_first_rows))
+
+imap(order_evaluated, \(e, style_nm) {
+  map(order_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    imap(order_groups, \(rows, g) {
+      boot_d <- map_dbl(seq_len(n_boot), \(i) mean(d[sample(rows, replace = TRUE)]))
+      tibble(styles = style_nm, a = pr[1], group = g, n = length(rows), diff = mean(d[rows]),
+             ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+    }) |> list_rbind()
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+# 22. Model Order: Context-Specific Rotations
+
+Added 2026-11-22. The system knows the risk context (high and increasing, high and
+decreasing, low and increasing) when it sends each message, so each respondent could get
+a separate rotation for each context. Two versions, compared with the finalist (the
+preference-only model order method, one rotation for every context):
+
+-   **Context rotations (means)**: the model adds tone x context, so the tone means can
+    differ by context; the preference slopes are shared.
+-   **Context rotations (means + slopes)**: the preference slopes can also differ by
+    context.
+
+Scoring uses each held-out respondent's own mean rating of each tone within each context,
+and averages the three contexts. For a single rotation this equals the score used
+everywhere else. The share worse off here is the observed share (not noise-corrected).
+
+```{r}
+#| label: Context Evaluate
+# Each respondent's mean rating of each tone within each context, for each style setting
+contexts <- levels(model_data[[1]]$context)
+M_context <- imap(style_data, \(s, style_nm) {
+  d <- if (style_nm == "Informal only") filter(panel_long, style == "informal") else panel_long
+  map(set_names(contexts), \(cx) {
+    w <- d |> filter(context == cx) |>
+      summarise(r = mean(rating_num), .by = c(subid, tone)) |>
+      pivot_wider(names_from = tone, values_from = r)
+    w <- w[match(ids, w$subid), ]
+    stopifnot(identical(w$subid, ids), !anyNA(w[, tone_levels]))
+    as.matrix(w[, tone_levels])
+  })
+})
+
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+context_methods <- imap(model_data, \(md, style_nm) list(
+  "Finalist (one rotation), drop 2"          = model_order(c(.50, .30, .20), md),
+  "Context rotations (means), drop 2"        = model_order(c(.50, .30, .20), md, context_terms = "means"),
+  "Context rotations (means + slopes), drop 2" = model_order(c(.50, .30, .20), md, context_terms = "means_slopes"),
+  "Finalist (one rotation), drop 1"          = model_order(c(.50, .30, .10, .10), md),
+  "Context rotations (means), drop 1"        = model_order(c(.50, .30, .10, .10), md, context_terms = "means"),
+  "Context rotations (means + slopes), drop 1" = model_order(c(.50, .30, .10, .10), md, context_terms = "means_slopes")))
+
+# Held-out weights for each respondent, method and context (averaged over the repeats in
+# which the respondent was held out), then each respondent's expected rating averaged over
+# the three contexts
+context_values <- imap(style_data, \(s, style_nm) {
+  meths <- context_methods[[style_nm]]
+  W <- map(meths, \(f) map(set_names(contexts), \(cx) matrix(0, n, length(tone_levels),
+                                                             dimnames = list(NULL, tone_levels))))
+  for (test in folds) {
+    train <- setdiff(seq_len(n), test)
+    for (nm in names(meths)) for (cx in contexts) {
+      W[[nm]][[cx]][test, ] <- W[[nm]][[cx]][test, ] +
+        meths[[nm]](NULL, test, train = train, context = cx) / cv_repeats
+    }
+  }
+  list(weights = W,
+       values = sapply(W, \(Wm) rowMeans(sapply(contexts, \(cx) rowSums(Wm[[cx]] * M_context[[style_nm]][[cx]])))),
+       even = rowMeans(sapply(contexts, \(cx) rowMeans(M_context[[style_nm]][[cx]]))))
+})
+
+imap(context_values, \(cv, style_nm) {
+  tibble(styles = style_nm, method = colnames(cv$values),
+         held_out_mean = colMeans(cv$values),
+         gain_vs_even = colMeans(cv$values - cv$even),
+         pct_worse_raw = colMeans(cv$values < cv$even),
+         pct_same_rotation_all_contexts = map_dbl(cv$weights, \(Wm)
+           mean(rowSums(abs(Wm[[1]] - Wm[[2]])) < 1e-9 & rowSums(abs(Wm[[1]] - Wm[[3]])) < 1e-9)))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+Each context version minus the finalist at the same drop, with 95% respondent bootstrap
+intervals:
+
+```{r}
+#| label: Context Paired
+context_pairs <- list(c("Context rotations (means), drop 2", "Finalist (one rotation), drop 2"),
+                      c("Context rotations (means + slopes), drop 2", "Finalist (one rotation), drop 2"),
+                      c("Context rotations (means), drop 1", "Finalist (one rotation), drop 1"),
+                      c("Context rotations (means + slopes), drop 1", "Finalist (one rotation), drop 1"))
+
+imap(context_values, \(cv, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(context_pairs, \(pr) {
+    d <- cv$values[, pr[1]] - cv$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 23. Model Order: Weight Split Tuning
+
+Added 2026-11-22. The finalist (preference-only model order) uses 50/30/20 for its top
+three tones. Here every split of 100% across one to five tones, in steps of 10 points,
+with weights that never increase down the order and a top weight of at most 90%, is
+scored with the same model: 29 splits, from 90/10 to an even 20/20/20/20/20. This ignores
+the variety standard on purpose. Kept tones in the same tier still share the weights of
+the positions they cover, and the bottom positions are always dropped.
+
+Two analyses:
+
+1.  **Every split, held out** (descriptive): each split's held-out score on the usual
+    folds. Picking the best from this table flatters it, because the same respondents
+    choose and score the split.
+2.  **Nested tuning** (the honest test): inside each training fold, a 5-fold inner
+    cross-validation scores every split and picks one, which is then scored on the outer
+    held-out respondents. Two picking rules: the highest inner mean, and the split with
+    the fewest people worse off among those within 0.03 points of the highest inner mean
+    (the selection rule in `methods_candidates.qmd`). Both are compared with a fixed
+    50/30/20.
+
+"Worse off" is relative to an even split of all five tones and noise-corrected as in the
+other sections (the residual SD comes from the full-sample style model, as everywhere in
+this script).
+
+```{r}
+#| label: Tuning Grid
+# Every non-increasing split of 10 tenths over up to five positions, top weight <= 9
+split_grid <- expand_grid(w1 = 0:9, w2 = 0:9, w3 = 0:9, w4 = 0:9, w5 = 0:9) |>
+  filter(w1 + w2 + w3 + w4 + w5 == 10, w1 >= w2, w2 >= w3, w3 >= w4, w4 >= w5)
+splits <- split_grid |>
+  pmap(\(...) { w <- c(...) / 10; w[w > 0] }) |>
+  set_names(pmap_chr(split_grid, \(...) { w <- c(...); paste(10 * w[w > 0], collapse = "/") }))
+length(splits)
+names(splits)
+```
+
+```{r}
+#| label: Tuning Helpers
+# The summary of one set of held-out weights: mean expected rating, gain over an even split
+# of all five tones, and the noise-corrected shares worse off and clearly worse off.
+# Weights for each split come from apply_slot_weights() in functions_assignment.R.
+score_split <- function(W, M, sd_resid, n_per_tone, rows = seq_len(nrow(M))) {
+  W <- W[rows, , drop = FALSE]; M <- M[rows, , drop = FALSE]
+  v <- rowSums(W * M); g <- v - rowMeans(M)
+  noise_var <- sd_resid^2 / n_per_tone * rowSums((W - 1 / ncol(W))^2)
+  true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+  c(mean = mean(v), gain = mean(g),
+    pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+    pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd))
+}
+```
+
+```{r}
+#| label: Tuning Run
+# Re-set the seed: the outer folds are the same as above (the first draw after the seed);
+# the inner folds are drawn next, once per outer fold
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+inner_folds <- map(folds, \(test) map(make_folds(setdiff(seq_len(n), test), 5, 1), "test"))
+
+tuning <- imap(style_data, \(s, style_nm) {
+  f <- model_order(c(.50, .30, .20), model_data[[style_nm]])   # weights are applied below
+  W_all <- map(splits, \(w) matrix(0, n, length(tone_levels), dimnames = list(NULL, tone_levels)))
+  W_nested <- map(c(best_mean = 1, fewest_worse = 2, fixed_50_30_20 = 3),
+                  \(x) matrix(0, n, length(tone_levels), dimnames = list(NULL, tone_levels)))
+  chosen <- tibble()
+  for (k in seq_along(folds)) {
+    test <- folds[[k]]; train <- setdiff(seq_len(n), test)
+    # Outer predictions and tiers, from a model fitted on the outer training fold
+    r_out <- f(NULL, test, train = train, ranks = TRUE)
+    for (nm in names(splits)) {
+      W_all[[nm]][test, ] <- W_all[[nm]][test, ] +
+        apply_slot_weights(r_out$pred, r_out$tier, splits[[nm]]) / cv_repeats
+    }
+    # Inner cross-validation within the outer training fold: every training respondent
+    # is predicted once, from a model fitted on the other inner folds
+    pred_in <- tier_in <- matrix(NA_real_, n, length(tone_levels))
+    for (inner_test in inner_folds[[k]]) {
+      r_in <- f(NULL, inner_test, train = setdiff(train, inner_test), ranks = TRUE)
+      pred_in[inner_test, ] <- r_in$pred; tier_in[inner_test, ] <- r_in$tier
+    }
+    inner <- map(splits, \(w) score_split(apply_slot_weights(pred_in[train, ], tier_in[train, ], w),
+                                          s$M[train, ], s$sd_resid, s$n_per_tone)) |>
+      bind_rows(.id = "split")
+    pick_best <- inner$split[which.max(inner$mean)]
+    near <- inner |> filter(mean >= max(mean) - 0.03)
+    pick_fewest <- near$split[which.min(replace_na(near$pct_worse, Inf))]
+    chosen <- bind_rows(chosen, tibble(fold = k, best_mean = pick_best, fewest_worse = pick_fewest))
+    picks <- c(best_mean = pick_best, fewest_worse = pick_fewest, fixed_50_30_20 = "50/30/20")
+    for (rule in names(picks)) {
+      W_nested[[rule]][test, ] <- W_nested[[rule]][test, ] +
+        apply_slot_weights(r_out$pred, r_out$tier, splits[[picks[[rule]]]]) / cv_repeats
+    }
+  }
+  list(W_all = W_all, W_nested = W_nested, chosen = chosen)
+})
+```
+
+## Every split, held out
+
+Sorted by held-out mean within each style setting. Selection-biased: use it to see the
+shape of the trade-off, not to pick a winner. Split labels give the percentage for each
+position, highest first.
+
+```{r}
+#| label: Tuning All Splits
+tuning_all <- imap(tuning, \(tu, style_nm) {
+  s <- style_data[[style_nm]]
+  map(tu$W_all, \(W) score_split(W, s$M, s$sd_resid, s$n_per_tone)) |>
+    bind_rows(.id = "split") |>
+    mutate(styles = style_nm, .before = 1,
+           tones = map_int(split, \(x) length(str_split(x, "/")[[1]])),
+           top_weight = map_dbl(split, \(x) as.numeric(str_split(x, "/")[[1]][1])),
+           rank = min_rank(desc(mean)))
+}) |>
+  list_rbind()
+
+tuning_all |>
+  arrange(styles, rank) |>
+  mutate(across(c(mean, gain, pct_worse, pct_clearly), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+```{r}
+#| label: Tuning Plot
+#| fig-width: 11
+#| fig-height: 8
+# The trade-off across all splits: held-out mean (x) against the estimated share worse off
+# than an even split (top row) and clearly worse off (bottom row), labelled by split and
+# coloured by the number of tones kept. The even split itself is the baseline, so it is left out.
+tuning_all |>
+  filter(split != "20/20/20/20/20") |>
+  pivot_longer(c(pct_worse, pct_clearly), names_to = "measure", values_to = "share") |>
+  mutate(measure = factor(measure, levels = c("pct_worse", "pct_clearly"),
+                          labels = c("Worse off", "Clearly worse off (0.25+ points)"))) |>
+  ggplot(aes(x = mean, y = share, color = factor(tones))) +
+  geom_point(size = 2) +
+  geom_text(aes(label = split), size = 2.6, vjust = -0.8, check_overlap = TRUE, show.legend = FALSE) +
+  facet_grid(measure ~ styles, scales = "free") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Held-out mean helpfulness", y = "Estimated share, vs. an even split of all five tones",
+       color = "Tones kept",
+       subtitle = "Labels are percentages by position. Best is toward the bottom right.") +
+  theme(legend.position = "bottom")
+```
+
+## Nested tuning
+
+```{r}
+#| label: Tuning Nested
+# Splits chosen across the 30 outer folds, by rule
+imap(tuning, \(tu, style_nm) tu$chosen |>
+       pivot_longer(-fold, names_to = "rule", values_to = "split") |>
+       count(rule, split, sort = TRUE) |>
+       mutate(styles = style_nm, .before = 1)) |>
+  list_rbind() |>
+  print(n = Inf)
+
+# Held-out performance of each rule, and its mo_paired difference from a fixed 50/30/20
+imap(tuning, \(tu, style_nm) {
+  s <- style_data[[style_nm]]
+  v_fixed <- rowSums(tu$W_nested$fixed_50_30_20 * s$M)
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  imap(tu$W_nested, \(W, rule) {
+    m <- score_split(W, s$M, s$sd_resid, s$n_per_tone)
+    d <- rowSums(W * s$M) - v_fixed
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, rule = rule, held_out_mean = m[["mean"]],
+           pct_worse = m[["pct_worse"]], diff_vs_fixed = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## Finer grid and the 5.5 target
+
+Added 2026-11-22. Which splits reach a held-out mean of 5.5 on informal messages? The same
+outer predictions are scored on a finer grid: every non-increasing split in steps of 5
+points over one to five positions, top weight at most 90% (190 splits). Like the first
+table, this is selection-biased; the nested results above are the honest check.
+
+Results when added: on informal messages, 11 splits reach 5.50 and 5 more fall just
+short (5.495 or more). All of them break the variety standard: two-tone splits from 90/10
+down to 60/40, or three-tone splits with a top weight of at least 75% and a third tone of 5
+to 10% (75/20/5, 80/15/5, 80/10/10, 75/15/10, ...). No three-tone split with every tone at
+20% or more reaches 5.5, and no split reaches 5.5 on pooled styles (the best is 5.46).
+Nested tuning confirms that about 5.5 informal is reachable held out (5.53 for the
+highest-mean rule, which picked 90/10 in every fold; 5.50 for the fewest-worse-off rule,
+mostly 80/10/10). The cost is more people clearly worse off than the even split: 3.2% to
+4.2% informal and 3.6% to 5.6% pooled, against 2.3% and 2.0% at 50/30/20. 50/30/20 was kept.
+
+```{r}
+#| label: Tuning Fine Grid
+fine_grid <- expand_grid(w1 = 0:18, w2 = 0:18, w3 = 0:18, w4 = 0:18, w5 = 0:18) |>
+  filter(w1 + w2 + w3 + w4 + w5 == 20, w1 >= w2, w2 >= w3, w3 >= w4, w4 >= w5)
+fine_splits <- fine_grid |>
+  pmap(\(...) { w <- c(...) / 20; w[w > 0] }) |>
+  set_names(pmap_chr(fine_grid, \(...) { w <- c(...); paste(5 * w[w > 0], collapse = "/") }))
+length(fine_splits)
+
+# Outer held-out predictions on the same folds as Tuning Run (each fold's fit is cached)
+fine_scores <- imap(style_data, \(s, style_nm) {
+  f <- model_order(c(.50, .30, .20), model_data[[style_nm]])
+  W <- map(fine_splits, \(w) matrix(0, n, length(tone_levels), dimnames = list(NULL, tone_levels)))
+  for (test in folds) {
+    r <- f(NULL, test, train = setdiff(seq_len(n), test), ranks = TRUE)
+    for (nm in names(fine_splits)) {
+      W[[nm]][test, ] <- W[[nm]][test, ] +
+        apply_slot_weights(r$pred, r$tier, fine_splits[[nm]]) / cv_repeats
+    }
+  }
+  map(W, \(Wm) score_split(Wm, s$M, s$sd_resid, s$n_per_tone)) |>
+    bind_rows(.id = "split") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind()
+
+fine_wide <- fine_scores |>
+  mutate(tones = map_int(split, \(x) length(str_split(x, "/")[[1]])),
+         min_share = map_dbl(split, \(x) min(as.numeric(str_split(x, "/")[[1]])))) |>
+  select(styles, split, tones, min_share, mean, pct_worse, pct_clearly) |>
+  pivot_wider(names_from = styles, values_from = c(mean, pct_worse, pct_clearly)) |>
+  rename_with(\(x) str_replace_all(str_to_lower(x), " ", "_"))
+
+# Splits within 0.01 of 5.5 informal or above, with 50/30/20 for reference
+fine_wide |>
+  filter(mean_informal_only >= 5.49 | split == "50/30/20") |>
+  arrange(desc(mean_informal_only)) |>
+  mutate(reaches_5_5 = mean_informal_only >= 5.5, .after = min_share) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+
+# The best splits that meet the variety standard (3+ tones, none under 20%)
+fine_wide |>
+  filter(tones >= 3, min_share >= 20) |>
+  arrange(desc(mean_informal_only)) |>
+  slice_head(n = 5) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 24. Model Order Without Acknowledging
+
+Added 2026-11-22. The model order method considers all five tones and assigns
+acknowledging only when the model predicts it among a person's top three. Earlier methods
+dropped acknowledging entirely. Here the finalist (50/30/20) is scored with acknowledging
+excluded (`exclude_tones` in `model_order()`): the model is still fitted on every rating,
+so the other tones' predictions are unchanged, but acknowledging is never assigned.
+
+Besides the overall comparison, the paired difference is shown for the respondents the
+change actually affects: those who receive some acknowledging under the five-tone version.
+
+```{r}
+#| label: No Acknowledging Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+no_ack_methods <- imap(model_data, \(md, style_nm) list(
+  "Model order (all five tones)"       = model_order(c(.50, .30, .20), md),
+  "Model order (no acknowledging)"     = model_order(c(.50, .30, .20), md, exclude_tones = "acknowledging"),
+  "Even split (all five)"              = fixed(rep(1 / 5, 5))))
+
+no_ack_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(no_ack_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+imap(no_ack_evaluated, \(e, style_nm) {
+  map(set_names(names(no_ack_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1,
+           share_acknowledging = map_dbl(method, \(nm) mean(e$weights[[nm]][, "acknowledging"])))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+No acknowledging minus all five tones, for everyone and for the respondents who receive
+some acknowledging under the five-tone version, with 95% respondent bootstrap intervals:
+
+```{r}
+#| label: No Acknowledging Paired
+imap(no_ack_evaluated, \(e, style_nm) {
+  d <- e$values[, "Model order (no acknowledging)"] - e$values[, "Model order (all five tones)"]
+  affected <- which(e$weights[["Model order (all five tones)"]][, "acknowledging"] > 0)
+  map(list(everyone = seq_len(n), affected = affected), \(rows) {
+    boot_d <- map_dbl(seq_len(n_boot), \(i) mean(d[sample(rows, replace = TRUE)]))
+    tibble(n = length(rows), diff = mean(d[rows]),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+  }) |>
+    list_rbind(names_to = "group") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 25. Own Order Variations
+
+Added 2026-11-22. Three ways of assigning tones from the person's own stated preference
+order over all five tones (acknowledging included), with no model. They replaced the
+revised norms rule (Section 13) in `finalist_methods.qmd`, and only the tiebreak version
+was kept there. Each is scored against the model order finalist and the five-tone even
+split, on the same folds.
+
+-   **Own order (plain)**: `own_order_plain()`. 50/30/20 go down the person's preference
+    order and tied tones share the positions they cover (two tied first and one second
+    gives 40/40/20; four tied first gives 25% each; all five tied gives 20% each). Tones
+    below the third position get nothing, but a tie that straddles it keeps every tone in
+    the tie, so some people get four or five tones, some under 20%.
+-   **Own order drop 2 (share)**: `own_top_three(ties = "share")`. Exactly three tones:
+    tones are dropped from the bottom of the person's preference order until three
+    remain, and within a tied tier the tone with the lowest training-fold mean rating
+    goes first. Kept tones that are tied on preference share their positions' weights
+    (one first and two tied second gives 50/25/25). The same method as "Own top three,
+    50/30/20" in Section 1.
+-   **Own order drop 2 (tiebreak)**: `own_top_three(ties = "sample")`. The same three
+    tones, but kept ties are also ordered by the training-fold means, so everyone gets
+    exactly 50/30/20.
+
+```{r}
+#| label: Own Order Variations Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as in Sections 14 and 24 (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+own_variation_methods <- map(model_data, \(md) list(
+  "Even split (all five)"       = fixed(rep(1 / 5, 5)),
+  "Own order (plain)"           = own_order_plain(c(.50, .30, .20)),
+  "Own order drop 2 (share)"    = own_top_three(c(.50, .30, .20), ties = "share"),
+  "Own order drop 2 (tiebreak)" = own_top_three(c(.50, .30, .20), ties = "sample"),
+  "Model order"                 = model_order(c(.50, .30, .20), md)))
+
+own_variation_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(own_variation_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out scores against the even split (metrics_vs_even() is defined in Section 15)
+imap(own_variation_evaluated, \(e, style_nm) {
+  map(set_names(names(own_variation_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+What each method assigns, with tones ranked (and the model fitted) on the full sample,
+pooled styles. Held-out weights are averaged over the six repeats, which mixes different
+tones for the same person, so reach is counted on one full-sample assignment instead.
+`pct_tone_under_20` is the share of respondents given at least one tone at under 20%.
+
+```{r}
+#| label: Own Order Variations Reach
+top_full <- names(sort(colMeans(style_data[["Pooled styles"]]$M), decreasing = TRUE))
+imap(own_variation_methods[["Pooled styles"]], \(f, nm) {
+  W <- if ("train" %in% names(formals(f))) f(top_full, seq_len(n), train = seq_len(n)) else
+    f(top_full, seq_len(n))
+  least <- apply(W, 1, \(x) min(x[x > 1e-9]))
+  tibble(method = nm,
+         tones_min = min(rowSums(W > 1e-9)),
+         tones_max = max(rowSums(W > 1e-9)),
+         distinct_rotations = n_distinct(apply(W, 1, rotation_label)),
+         pct_tone_under_20 = mean(least < .20 - 1e-9))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+Paired differences between the four non-baseline methods (`a` minus `b`), with 95%
+respondent bootstrap intervals:
+
+```{r}
+#| label: Own Order Variations Paired
+own_variation_pairs <- combn(setdiff(names(own_variation_methods[[1]]), baseline), 2,
+                             simplify = FALSE)
+imap(own_variation_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(own_variation_pairs, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+  }) |>
+    list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+# 26. Model Order: Training on One Survey Order
+
+Added 2026-11-22. Half the respondents did the preferences survey before rating the
+messages (prefs first) and half after (prefs second). The finalist model pools both and has
+no survey-order term (Section 21 found that order-specific slopes do not help held out).
+Here the model is trained on one group only, to ask whether one survey order gives more
+informative training data. Prefs-second data might link preferences and ratings more
+closely, but partly because people may describe ratings they have just given, which a
+deployed system (survey always first) would not see.
+
+On the same folds, the finalist model (50/30/20, drop 2) is trained on:
+
+-   **everyone** in the training fold (the finalist as it is);
+-   **prefs first** respondents in the training fold only;
+-   **prefs second** respondents in the training fold only;
+-   **a random half** of the training fold, as a size-matched control (each group is
+    about half the sample, so a group-only model has about half the training data). Three
+    fixed random halves are used and their held-out values averaged.
+
+Every version is scored on all held-out respondents, and results are shown for everyone
+and for each survey-order group. The prefs-first held-out respondents are the closest match
+to deployment. `captured` is the gain over the even split as a share of the noise-free
+50/30/20 ceiling's gain (as in `finalist_methods.qmd`), with the ceiling simulated from
+each test group's own tone means and the mixed model's person-by-tone SD.
+
+```{r}
+#| label: Training Subset Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed); the random halves are
+# the next draws. prefs_first_rows is from Section 21 (Order Data).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+random_halves <- map(1:3, \(k) sort(sample(n, round(n / 2))))
+prefs_second_rows <- setdiff(seq_len(n), prefs_first_rows)
+
+# Restrict a method's training rows to the respondents in `keep`; the held-out rows and
+# the tone ranking `top` are unchanged
+train_on <- function(f, keep) {
+  force(f)
+  force(keep)
+  function(top, rows, train) f(top, rows, train = intersect(train, keep))
+}
+
+subset_methods <- map(model_data, \(md) {
+  mo <- model_order(c(.50, .30, .20), md)
+  c(list("Even split (all five)" = fixed(rep(1 / 5, 5)),
+         "Train on everyone"     = mo,
+         "Train on prefs first"  = train_on(mo, prefs_first_rows),
+         "Train on prefs second" = train_on(mo, prefs_second_rows)),
+    set_names(map(random_halves, \(h) train_on(mo, h)), paste("Train on random half", 1:3)))
+})
+
+# Training respondents per fold under each version
+tibble(version = c("Train on everyone", "Train on prefs first", "Train on prefs second",
+                   paste("Train on random half", 1:3)),
+       keep = c(list(seq_len(n), prefs_first_rows, prefs_second_rows), random_halves)) |>
+  mutate(mean_training_n = map_dbl(keep, \(k) mean(map_int(folds, \(test)
+           length(intersect(setdiff(seq_len(n), test), k)))))) |>
+  select(-keep)
+
+subset_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(subset_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out mean of each random half, to show how much one half varies
+imap(subset_evaluated, \(e, style_nm)
+  tibble(styles = style_nm, version = paste("Train on random half", 1:3),
+         held_out_mean = colMeans(e$values[, paste("Train on random half", 1:3)]))) |>
+  list_rbind() |>
+  mutate(held_out_mean = round(held_out_mean, 3))
+
+# Values per respondent, with the three random halves averaged into one control
+subset_values <- map(subset_evaluated, \(e) {
+  v <- e$values
+  cbind(v[, c("Even split (all five)", "Train on everyone", "Train on prefs first",
+              "Train on prefs second")],
+        "Train on a random half" = rowMeans(v[, paste("Train on random half", 1:3)]))
+})
+test_groups <- list(everyone = seq_len(n), prefs_first = prefs_first_rows,
+                    prefs_second = prefs_second_rows)
+
+# Noise-free 50/30/20 ceiling for each test group (its own seed, so the bootstrap below
+# does not depend on it)
+group_ceiling <- withr::with_seed(102030, imap(style_data, \(s, style_nm) {
+  imap(test_groups, \(rows, g) {
+    mu <- colMeans(s$M[rows, ])
+    sims <- matrix(rnorm(1e5 * length(mu), 0, s$sd_person_tone), ncol = length(mu)) +
+      matrix(mu, nrow = 1e5, ncol = length(mu), byrow = TRUE)
+    top3 <- t(apply(sims, 1, sort, decreasing = TRUE))[, 1:3]
+    tibble(styles = style_nm, test_group = g, noise_free_ceiling = mean(top3 %*% c(.50, .30, .20)))
+  }) |> list_rbind()
+}) |> list_rbind())
+
+imap(subset_values, \(v, style_nm) {
+  imap(test_groups, \(rows, g) {
+    tibble(styles = style_nm, test_group = g, n = length(rows),
+           training = colnames(v)[-1],
+           held_out_mean = colMeans(v[rows, -1, drop = FALSE]),
+           even_split = mean(v[rows, "Even split (all five)"]))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  left_join(group_ceiling, by = c("styles", "test_group")) |>
+  mutate(gain = held_out_mean - even_split,
+         captured = gain / (noise_free_ceiling - even_split)) |>
+  select(styles, test_group, n, training, held_out_mean, gain, noise_free_ceiling, captured) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Paired differences (`a` minus `b`) for each test group, with 95% respondent bootstrap
+intervals: each one-group version against training on everyone and against the
+size-matched random half, and the two survey orders against each other.
+
+```{r}
+#| label: Training Subset Paired
+subset_pairs <- list(c("Train on prefs first", "Train on everyone"),
+                     c("Train on prefs second", "Train on everyone"),
+                     c("Train on a random half", "Train on everyone"),
+                     c("Train on prefs first", "Train on a random half"),
+                     c("Train on prefs second", "Train on a random half"),
+                     c("Train on prefs second", "Train on prefs first"))
+imap(subset_values, \(v, style_nm) {
+  map(subset_pairs, \(pr) {
+    d <- v[, pr[1]] - v[, pr[2]]
+    imap(test_groups, \(rows, g) {
+      boot_d <- map_dbl(seq_len(n_boot), \(i) mean(d[sample(rows, replace = TRUE)]))
+      tibble(styles = style_nm, a = pr[1], b = pr[2], test_group = g, diff = mean(d[rows]),
+             ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975))
+    }) |> list_rbind()
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+# 27. Model Order: Personalized Style
+
+Added 2026-11-22. Every method so far fixes the style: pooled scores mix formal and informal
+messages, and informal-only scores give everyone informal messages (which rate higher on
+average). Here the model order method also chooses each person's style, with one style for
+every tone in their rotation: the model predicts each person's ratings of every tone in
+each style, builds the best 50/30/20 rotation within each style, and gives the person the
+style whose rotation has the higher predicted mean (`model_order_style()` in
+`functions_assignment.R`). The only person-level style predictor available at deployment
+is the formality preference item; the "slopes" version also lets preference slopes differ
+by style.
+
+Methods are scored on a respondent x 10 matrix of mean ratings, one column per style x tone
+(three messages each), and compared with model order giving everyone informal messages
+(the current finalist, as scored on informal messages). The baseline is an even split of
+the five tones, informal.
+
+## How much do people differ in style preference?
+
+A mixed model with a person x style random effect gives the stable spread of personal
+style preferences. If true person-level informal-minus-formal gaps are normal, a perfect
+style choice gains, over informal for everyone, the mean of max(0, formal - informal)
+across people.
+
+```{r}
+#| label: Style Variation
+m_style <- lme4::lmer(rating_num ~ tone * style + context + (1 | subid) + (1 | subid:tone) +
+                        (1 | subid:style),
+                      data = model_data[["Pooled styles"]])
+vc <- as.data.frame(lme4::VarCorr(m_style))
+vc[, c("grp", "sdcor")]
+
+# Informal minus formal, averaged over tones, and the SD of true personal gaps (the
+# difference of two person x style effects)
+emm_style <- emmeans::emmeans(m_style, ~ style)
+gap_mean <- diff(summary(emm_style)$emmean)
+gap_sd <- sqrt(2) * vc$sdcor[vc$grp == "subid:style"]
+tibble(mean_gap_informal_minus_formal = gap_mean, sd_true_gap = gap_sd,
+       pct_truly_prefer_formal = pnorm(0, gap_mean, gap_sd),
+       max_gain_perfect_style_choice = gap_sd * dnorm(gap_mean / gap_sd) -
+         gap_mean * pnorm(-gap_mean / gap_sd)) |>
+  mutate(across(everything(), \(x) round(x, 3)))
+
+# Does formality preference predict each person's observed style gap?
+style_gap <- model_data[["Pooled styles"]] |>
+  summarise(rating = mean(rating_num), .by = c(subid, style, pref_formality)) |>
+  pivot_wider(names_from = style, values_from = rating) |>
+  mutate(gap = informal - formal)
+style_gap |>
+  summarise(n = n(), mean_gap = mean(gap), pct_formal_higher = mean(gap < 0),
+            .by = pref_formality) |>
+  arrange(pref_formality) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+cor.test(style_gap$gap, style_gap$pref_formality)
+```
+
+## Held-out scores
+
+```{r}
+#| label: Style Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+# Respondent x (style x tone) mean ratings, columns in style_cols() order
+M_style <- panel_long |>
+  summarise(rating = mean(rating_num, na.rm = TRUE), .by = c(subid, style, tone)) |>
+  mutate(col = paste(style, tone, sep = "_")) |>
+  select(subid, col, rating) |>
+  pivot_wider(names_from = col, values_from = rating) |>
+  arrange(subid)
+stopifnot(identical(M_style$subid, ids))
+M_style <- as.matrix(M_style[, style_cols()])
+stopifnot(!anyNA(M_style))
+
+# Style best case (in-sample, not a usable method): the informal-model tones, with each
+# person's style chosen by their own ratings of those tones in each style. It gains from
+# rating noise, so it overstates what a perfect style choice adds.
+style_best_case <- function(f) {
+  g <- as_style(f, "informal")
+  function(top, rows, train) {
+    W <- g(top, rows, train)
+    inf_cols <- paste("informal", tone_levels, sep = "_")
+    for_cols <- paste("formal", tone_levels, sep = "_")
+    v_inf <- rowSums(W[, inf_cols] * M_style[rows, inf_cols])
+    v_for <- rowSums(W[, inf_cols] * M_style[rows, for_cols])
+    switch_rows <- which(v_for > v_inf)
+    W[switch_rows, for_cols] <- W[switch_rows, inf_cols]
+    W[switch_rows, inf_cols] <- 0
+    W
+  }
+}
+
+mo_informal <- model_order(c(.50, .30, .20), model_data[["Informal only"]])
+mo_pooled <- model_order(c(.50, .30, .20), model_data[["Pooled styles"]])
+style_methods <- list(
+  "Even split (all five)"               = as_style(fixed(rep(1 / 5, 5)), "informal"),
+  "Model order, informal for everyone"  = as_style(mo_informal, "informal"),
+  "Model order (pooled fit), informal"  = as_style(mo_pooled, "informal"),
+  "Style chosen: formality preference"  = model_order_style(c(.50, .30, .20),
+                                                            model_data[["Pooled styles"]],
+                                                            "formality"),
+  "Style chosen: style-specific slopes" = model_order_style(c(.50, .30, .20),
+                                                            model_data[["Pooled styles"]],
+                                                            "slopes"),
+  "Style best case (own ratings)"       = style_best_case(mo_informal))
+
+style_evaluated <- c(evaluate_methods(style_methods, M_style, folds, cv_repeats),
+                     list(sd_resid = style_data[["Informal only"]]$sd_resid, n_per_tone = 3))
+
+# metrics_vs_even() is defined in Section 15; its baseline is the even split above.
+# pct_formal: share of each person's messages that are formal, averaged over people.
+map(set_names(names(style_methods)), \(nm) metrics_vs_even(style_evaluated, nm)) |>
+  list_rbind(names_to = "method") |>
+  mutate(pct_formal = map_dbl(method, \(nm)
+    mean(rowSums(style_evaluated$weights[[nm]][, paste("formal", tone_levels, sep = "_")])))) |>
+  arrange(desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+Each method minus model order with informal for everyone, with 95% respondent bootstrap
+intervals. `pct_changed` is the share of respondents whose expected rating differs.
+
+```{r}
+#| label: Style Paired
+v <- style_evaluated$values
+boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+map(setdiff(names(style_methods), c(baseline, "Model order, informal for everyone")), \(nm) {
+  d <- v[, nm] - v[, "Model order, informal for everyone"]
+  boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+  tibble(method = nm, diff = mean(d), ci_low = quantile(boot_d, .025),
+         ci_high = quantile(boot_d, .975), pct_changed = mean(abs(d) > 1e-9))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+# 28. Model Order With Early Feedback (5 Messages)
+
+Added 2026-11-22. Stated preferences leave about half of the noise-free 50/30/20 gain on the
+table (`finalist_methods.qmd`). A deployed system could also learn from a person's first
+ratings. This section simulates a short "sampler": each held-out person's informal ratings
+in one context (5 messages, one per tone) are used as feedback, and the rotation chosen with
+them is scored on that person's informal ratings in the other two contexts (10 messages
+that played no part in the choice). Each context takes a turn as the feedback context and
+results are averaged over the three rotations.
+
+Methods, all 50/30/20 on three tones, scored on the same messages:
+
+-   **Even split (all five)**: the baseline.
+-   **Fixed top 3**: the training respondents' top three tones for everyone.
+-   **Model order (finalist)**: preferences only, with tiers, as in the rest of the script.
+-   **Model order, no feedback**: the same model as below without the feedback update
+    (strict order, no tiers), so the feedback effect is isolated.
+-   **Feedback only**: the person's top three tones by their five feedback ratings, ties
+    broken by the training-fold ranking.
+-   **Model order + feedback**: `model_order_feedback()`. The model's preference-based
+    predictions are updated with the feedback by empirical Bayes (the fold's variance
+    components shrink the feedback toward the prediction according to its noise).
+
+This is idealized: the sampler covers every tone, while a deployed system would only see
+ratings for tones it sent. Scores use two messages per tone instead of three, so they are
+noisier than elsewhere, and are not directly comparable with other sections; compare
+methods within this section.
+
+```{r}
+#| label: Feedback Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+informal_ratings <- panel_long |>
+  filter(style == "informal") |>
+  select(subid, context, tone, rating_num)
+feedback_contexts <- levels(model_data[["Informal only"]]$context)
+
+# For each feedback context: the feedback matrix (that context's ratings) and the scoring
+# matrix (mean of the other two contexts), respondent x tone, rows in the order of `ids`
+to_matrix <- function(d) {
+  w <- d |>
+    summarise(rating = mean(rating_num), .by = c(subid, tone)) |>
+    pivot_wider(names_from = tone, values_from = rating) |>
+    arrange(subid)
+  stopifnot(identical(w$subid, ids))
+  as.matrix(w[, tone_levels])
+}
+rotations <- map(set_names(feedback_contexts), \(ctx) list(
+  feedback = to_matrix(filter(informal_ratings, context == ctx)),
+  score = to_matrix(filter(informal_ratings, context != ctx))))
+
+md_inf <- model_data[["Informal only"]]
+feedback_evaluated <- imap(rotations, \(r, ctx) {
+  methods_ctx <- list(
+    "Even split (all five)"    = fixed(rep(1 / 5, 5)),
+    "Fixed top 3"              = fixed(c(.50, .30, .20)),
+    "Model order (finalist)"   = model_order(c(.50, .30, .20), md_inf),
+    "Model order, no feedback" = model_order_feedback(c(.50, .30, .20), md_inf, r$feedback,
+                                                      ctx, use_feedback = FALSE),
+    "Feedback only"            = feedback_only(c(.50, .30, .20), r$feedback),
+    "Model order + feedback"   = model_order_feedback(c(.50, .30, .20), md_inf, r$feedback, ctx))
+  c(evaluate_methods(methods_ctx, r$score, folds, cv_repeats),
+    list(sd_resid = style_data[["Informal only"]]$sd_resid, n_per_tone = 2))
+})
+feedback_names <- names(feedback_evaluated[[1]]$weights)
+
+# Noise-free 50/30/20 ceiling for each rotation's scoring messages (its own seed, so the
+# bootstrap below does not depend on it), as in finalist_methods.qmd
+feedback_ceiling <- withr::with_seed(102030, map_dbl(rotations, \(r) {
+  mu <- colMeans(r$score)
+  sims <- matrix(rnorm(1e5 * 5, 0, style_data[["Informal only"]]$sd_person_tone), ncol = 5) +
+    matrix(mu, nrow = 1e5, ncol = 5, byrow = TRUE)
+  mean(t(apply(sims, 1, sort, decreasing = TRUE))[, 1:3] %*% c(.50, .30, .20)) - mean(mu)
+}))
+
+# Metrics in each rotation (metrics_vs_even() is defined in Section 15), averaged over the
+# three rotations. captured = gain as a share of the noise-free ceiling's gain.
+feedback_metrics <- imap(feedback_evaluated, \(e, ctx) {
+  map(set_names(feedback_names), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(feedback_context = ctx, captured = gain / feedback_ceiling[[ctx]])
+}) |>
+  list_rbind()
+
+feedback_metrics |>
+  summarise(across(c(held_out_mean, gain, captured, pct_worse, pct_clearly), mean),
+            .by = method) |>
+  arrange(desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+
+# Held-out mean by feedback context
+feedback_metrics |>
+  select(feedback_context, method, held_out_mean) |>
+  pivot_wider(names_from = feedback_context, values_from = held_out_mean) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+Paired differences on each respondent's expected rating averaged over the three rotations,
+with 95% respondent bootstrap intervals:
+
+```{r}
+#| label: Feedback Paired
+feedback_values <- reduce(map(feedback_evaluated, "values"), `+`) / length(feedback_evaluated)
+feedback_pairs <- list(c("Model order + feedback", "Model order (finalist)"),
+                       c("Model order + feedback", "Model order, no feedback"),
+                       c("Model order + feedback", "Feedback only"),
+                       c("Feedback only", "Model order (finalist)"),
+                       c("Model order (finalist)", "Fixed top 3"),
+                       c("Model order + feedback", "Fixed top 3"))
+boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+map(feedback_pairs, \(pr) {
+  d <- feedback_values[, pr[1]] - feedback_values[, pr[2]]
+  boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+  tibble(a = pr[1], b = pr[2], diff = mean(d), ci_low = quantile(boot_d, .025),
+         ci_high = quantile(boot_d, .975))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## By survey order
+
+Does feedback add more for people who did the preferences survey first? For people who
+rated the messages first, stated preferences may already reflect the ratings they had just
+given, so their preferences could predict their ratings better and leave less for feedback
+to add. The prefs-first group is the one that matches deployment. The model is still
+trained on everyone (Section 26 found that training on one order does not help); only
+the held-out respondents are split. `prefs_first_rows` is from Section 21 (Order Data).
+
+```{r}
+#| label: Feedback By Survey Order
+feedback_groups <- list(everyone = seq_len(n), prefs_first = prefs_first_rows,
+                        prefs_second = setdiff(seq_len(n), prefs_first_rows))
+
+# Held-out mean for each method and group
+imap(feedback_groups, \(rows, g)
+  tibble(group = g, n = length(rows), method = colnames(feedback_values),
+         held_out_mean = colMeans(feedback_values[rows, , drop = FALSE]))) |>
+  list_rbind() |>
+  pivot_wider(names_from = group, values_from = c(n, held_out_mean)) |>
+  select(method, starts_with("held_out_mean")) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Paired differences within each group, and the difference between the groups' gains
+map(feedback_pairs[1:4], \(pr) {
+  d <- feedback_values[, pr[1]] - feedback_values[, pr[2]]
+  g1 <- feedback_groups$prefs_first; g2 <- feedback_groups$prefs_second
+  boot <- map(boot_idx, \(idx) {
+    r1 <- sample(g1, replace = TRUE); r2 <- sample(g2, replace = TRUE)
+    c(prefs_first = mean(d[r1]), prefs_second = mean(d[r2]),
+      first_minus_second = mean(d[r1]) - mean(d[r2]))
+  }) |> do.call(what = rbind)
+  tibble(a = pr[1], b = pr[2],
+         group = c("prefs_first", "prefs_second", "first_minus_second"),
+         diff = c(mean(d[g1]), mean(d[g2]), mean(d[g1]) - mean(d[g2])),
+         ci_low = apply(boot, 2, quantile, .025), ci_high = apply(boot, 2, quantile, .975))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+# 29. Upsampling Underrepresented Groups
+
+Added 2026-11-23. Demographics have not helped any model so far (Sections 15 to 18), and
+the sample is unbalanced: the eight sex x ethnicity x orientation cells range from 157
+respondents (male, white only, straight) down to 4 (male, other ethnicity, other
+orientation), and only 52 respondents report an orientation other than straight. The
+tone x demographic estimates for the small groups are the noisiest. This section asks
+whether rebalancing the training data helps the demographic models, overall or for the
+smaller groups.
+
+Within each training fold (never the held-out respondents), the smaller cells are
+brought up to a share of the largest cell's size by adding synthetic respondents
+(`upsample_cells()` in `functions_assignment.R`):
+
+-   **Duplicate**: random oversampling. Whole respondents, with all their ratings, are
+    copied under new ids, spread evenly over the cell's members.
+-   **SMOTE**: each synthetic respondent lies between a cell member and one of its five
+    nearest neighbours in the same cell (on preferences, formality preference, age,
+    education and income). Preferences, numeric demographics and every rating are
+    interpolated with the same random fraction, message by message.
+-   **Full** brings every cell to the largest cell's size, which roughly triples a
+    training fold (about two thirds of it synthetic). **Half** brings every cell to half
+    the largest cell's size, which adds about 240 synthetic respondents to roughly 340
+    real ones.
+
+The three demographic models from Sections 15 to 18 are refitted on the upsampled folds:
+model order + demographics (fixed tone x demographic terms), model order + shrunk
+demographics (a random deviation for each cell and tone) and GLMnet. For GLMnet the
+inner cross-validation upsamples each inner training set separately and picks lambda on
+the inner held-out real respondents only. The preference-only model order finalist is
+also refitted on the full upsampled folds, as a check on whether reweighting the groups
+alone changes its tone order. All methods are 50/30/20 on three tones and are scored on
+informal messages.
+
+What to expect: upsampling adds no information. Copies and interpolations of 4 or 16
+people are still 4 or 16 people, so the small groups' estimates are no more accurate; the
+model just treats them as if they were. In classification, rebalancing mainly moves a
+decision threshold toward the rare class. Here the outcome is a rating and the imbalance
+is in the predictors, so the main possible effect is to tilt the fitted tone patterns
+toward the smaller groups. That could help the people in those groups at some cost to
+everyone else, which is why results are also shown by group. Two side effects: in the
+mixed models, synthetic respondents shrink the standard errors, so the significance
+tiers split tones more readily; in the shrunk-demographics model, larger cells mean less
+shrinkage of the cells' tone deviations.
+
+```{r}
+#| label: Upsample Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed). The synthetic
+# respondents' seeds come from each fold's training rows (augment_cached()).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+md_inf <- model_data[["Informal only"]]
+upsample_schemes <- list("none"            = NULL,
+                         "duplicate, half" = upsampler("duplicate", .5),
+                         "duplicate, full" = upsampler("duplicate", 1),
+                         "SMOTE, half"     = upsampler("smote", .5),
+                         "SMOTE, full"     = upsampler("smote", 1))
+upsample_models <- list(
+  "Model order + demographics"        = \(aug) model_order(c(.50, .30, .20), md_inf,
+                                                           demographics = TRUE, augment = aug),
+  "Model order + shrunk demographics" = \(aug) model_order(c(.50, .30, .20), md_inf,
+                                                           demographics = "shrunk", augment = aug),
+  "GLMnet"                            = \(aug) glmnet_order(c(.50, .30, .20), md_inf,
+                                                            augment = aug),
+  "Model order (preferences only)"    = \(aug) model_order(c(.50, .30, .20), md_inf,
+                                                           augment = aug))
+upsample_specs <- expand_grid(model = names(upsample_models),
+                              scheme = names(upsample_schemes)) |>
+  filter(model != "Model order (preferences only)" |
+           scheme %in% c("none", "duplicate, full", "SMOTE, full")) |>
+  mutate(method = paste(model, scheme, sep = " | "))
+finalist_up <- "Model order (preferences only) | none"
+
+upsample_methods <- c(
+  list("Even split (all five)" = fixed(rep(1 / 5, 5))),
+  set_names(map2(upsample_specs$model, upsample_specs$scheme,
+                 \(m, s) upsample_models[[m]](upsample_schemes[[s]])),
+            upsample_specs$method))
+
+upsample_evaluated <- c(evaluate_methods(upsample_methods, style_data[["Informal only"]]$M,
+                                         folds, cv_repeats),
+                        list(sd_resid = style_data[["Informal only"]]$sd_resid,
+                             n_per_tone = style_data[["Informal only"]]$n_per_tone))
+```
+
+Held-out scores. `vs_none` is each method minus the same model without upsampling, and
+`vs_finalist` is each method minus the preference-only finalist, with 95% respondent
+bootstrap intervals.
+
+```{r}
+#| label: Upsample Results
+# Size of the upsampled outer training folds: real and synthetic respondents
+aug_keys <- str_subset(ls(model_order_cache), "^aug ")
+aug_real <- map_int(aug_keys, \(k) n_distinct(model_order_cache[[k]]$orig_subid))
+aug_keys <- aug_keys[aug_real > n - max(lengths(folds)) - 1]
+tibble(scheme = str_extract(aug_keys, "^aug (\\S+)", group = 1),
+       real = map_int(aug_keys, \(k) n_distinct(model_order_cache[[k]]$orig_subid)),
+       total = map_int(aug_keys, \(k) n_distinct(model_order_cache[[k]]$subid))) |>
+  summarise(folds = n(), real = mean(real), synthetic = mean(total - real),
+            pct_synthetic = mean((total - real) / total), .by = scheme) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+v_up <- upsample_evaluated$values
+# Mean of `d` over `rows`, with a 95% bootstrap interval resampling those rows (its own
+# seed, so every comparison uses the same resamples of a given set of rows)
+boot_ci <- function(d, rows = seq_len(n)) {
+  x <- d[rows]
+  boot_d <- withr::with_seed(102030, replicate(n_boot, mean(x[sample.int(length(x), replace = TRUE)])))
+  c(diff = mean(x), ci_low = quantile(boot_d, .025, names = FALSE),
+    ci_high = quantile(boot_d, .975, names = FALSE))
+}
+
+upsample_specs |>
+  mutate(metrics = map(method, \(nm) metrics_vs_even(upsample_evaluated, nm)),
+         vs_none = map2(method, model, \(nm, mdl)
+           boot_ci(v_up[, nm] - v_up[, paste(mdl, "none", sep = " | ")])),
+         vs_finalist = map(method, \(nm) boot_ci(v_up[, nm] - v_up[, finalist_up]))) |>
+  unnest_wider(metrics) |>
+  unnest_wider(vs_none, names_sep = "_") |>
+  unnest_wider(vs_finalist, names_sep = "_") |>
+  select(model, scheme, held_out_mean, gain, pct_clearly, starts_with("vs_")) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## By group
+
+The case for upsampling is the smaller groups, so the comparisons are repeated within
+each level of the demographics that define the cells, plus minority status. Intervals
+resample respondents within the level. Groups of 52 or 90 are small, so read these as
+checks for a clear benefit, not tests of small ones.
+
+```{r}
+#| label: Upsample By Group
+up_groups <- panel_long |>
+  distinct(subid, dem_sex, dem_ethnicity, dem_orientation, dem_minority) |>
+  arrange(subid) |>
+  mutate(across(-subid, as.character))
+stopifnot(identical(up_groups$subid, ids))
+up_levels <- up_groups |>
+  pivot_longer(-subid, names_to = "variable", values_to = "level") |>
+  mutate(row = match(subid, ids), group = paste(variable, level, sep = ": ")) |>
+  summarise(rows = list(row), n = n(), .by = group)
+
+# Each upsampled method minus the same model without upsampling, within each group
+by_group_up <- upsample_specs |>
+  filter(scheme != "none") |>
+  pmap(\(model, scheme, method) {
+    d <- v_up[, method] - v_up[, paste(model, "none", sep = " | ")]
+    pmap(up_levels, \(group, rows, n) {
+      boot_ci(d, rows) |> as.list() |> as_tibble() |> mutate(group = group, n = n)
+    }) |>
+      list_rbind() |>
+      mutate(model = model, scheme = scheme, .before = 1)
+  }) |>
+  list_rbind()
+
+# Compact view: difference from no upsampling (* = 95% interval excludes zero)
+by_group_up |>
+  mutate(cell = paste0(sprintf("%+.3f", diff), if_else(ci_low > 0 | ci_high < 0, "*", ""))) |>
+  select(model, scheme, group, cell) |>
+  pivot_wider(names_from = group, values_from = cell) |>
+  print(n = Inf, width = Inf)
+
+# For the groups the upsampling targets: every method's held-out mean within the group
+# and its difference from the finalist
+target_groups <- c("dem_orientation: other", "dem_ethnicity: other", "dem_minority: yes",
+                   "dem_sex: female")
+upsample_specs |>
+  pmap(\(model, scheme, method) {
+    d <- v_up[, method] - v_up[, finalist_up]
+    pmap(filter(up_levels, group %in% target_groups), \(group, rows, n) {
+      boot_ci(d, rows) |> as.list() |> as_tibble() |>
+        mutate(group = group, n = n, held_out_mean = mean(v_up[rows, method]))
+    }) |>
+      list_rbind() |>
+      mutate(model = model, scheme = scheme, .before = 1)
+  }) |>
+  list_rbind() |>
+  select(group, n, model, scheme, held_out_mean, diff_vs_finalist = diff, ci_low, ci_high) |>
+  arrange(group, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Results when added (informal messages):
+
+-   **No upsampled model beats the preference-only finalist** (5.46). The best is the
+    finalist itself refitted on SMOTE folds (+0.001, -0.007 to 0.008).
+-   **Fixed demographics gain a little** from SMOTE (+0.006 to +0.008 over no upsampling,
+    intervals include zero), but stay below the finalist (-0.016, -0.031 to -0.002).
+-   **Shrunk demographics get worse** (-0.013 to -0.017, intervals exclude zero):
+    synthetic respondents make the small cells look large, so their noisy tone deviations
+    are no longer shrunk. GLMnet also drops (-0.007 to -0.012).
+-   **The targeted groups are not helped.** For respondents with an orientation other
+    than straight (n = 52), every demographic model is 0.05 to 0.10 below the finalist
+    with or without upsampling, and upsampling the shrunk model costs them a further 0.06
+    to 0.08. Minority and female respondents show the same pattern. The small gain for
+    fixed demographics comes mostly from men (+0.016), the majority group.
+
+# 30. Model Order: Tier Cutoff
+
+Added 2026-11-23. The tier walk calls a tone tied with its tier's top tone unless the
+difference is significant at alpha = .05, with no adjustment for multiple comparisons.
+For the equal-preference respondent (Section 14), Holm, Bonferroni and Tukey adjustments
+of the ten pairwise contrasts change no significance call, so its tiers are the same
+either way. Across respondents a stricter cutoff makes ties more common, which changes
+weights (e.g. 50/30/20 becomes 40/40/20). Here the cutoff is treated as a setting of the
+method and scored held out:
+
+-   **No tiers**: strict predicted order (every tone its own tier).
+-   **alpha = .10**: looser than the finalist.
+-   **alpha = .05**: the finalist.
+-   **Tukey level**: the critical value for all pairwise comparisons of five means,
+    |z| > 2.73 (alpha = .0064 per comparison).
+-   **alpha = .001**: much stricter, |z| > 3.29.
+
+All keep three tones with 50/30/20 by position; only the tie sharing differs. The model
+fit is the same for every cutoff (fits are cached by training fold), so differences come
+from the tiers alone.
+
+```{r}
+#| label: Tier Cutoff Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+alpha_tukey <- 2 * pnorm(-qtukey(.95, 5, Inf) / sqrt(2))
+cutoff_methods <- imap(model_data, \(md, style_nm) list(
+  "Even split (all five)"        = fixed(rep(1 / 5, 5)),
+  "No tiers"                     = model_order(c(.50, .30, .20), md, tiers = FALSE),
+  "alpha = .10"                  = model_order(c(.50, .30, .20), md, alpha = .10),
+  "alpha = .05 (finalist)"       = model_order(c(.50, .30, .20), md, alpha = .05),
+  "Tukey level (alpha = .0064)"  = model_order(c(.50, .30, .20), md, alpha = alpha_tukey),
+  "alpha = .001"                 = model_order(c(.50, .30, .20), md, alpha = .001)))
+
+cutoff_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(cutoff_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out metrics (metrics_vs_even() is defined in Section 15)
+imap(cutoff_evaluated, \(e, style_nm) {
+  map(set_names(names(cutoff_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Each cutoff minus the finalist, with 95% respondent bootstrap intervals. `pct_changed` is
+the share of respondents whose held-out expected rating differs from the finalist's.
+
+```{r}
+#| label: Tier Cutoff Paired
+imap(cutoff_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(setdiff(names(cutoff_methods[[style_nm]]),
+              c("Even split (all five)", "alpha = .05 (finalist)")), \(nm) {
+    d <- e$values[, nm] - e$values[, "alpha = .05 (finalist)"]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, method = nm, diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_changed = mean(abs(d) > 1e-9))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+How often each cutoff produces each split, with every respondent assigned from the
+full-sample fit (informal ratings), as in Section 14:
+
+```{r}
+#| label: Tier Cutoff Splits
+md_cut <- model_data[["Informal only"]]
+top_cut <- names(sort(colMeans(style_data[["Informal only"]]$M), decreasing = TRUE))
+cutoff_alphas <- c("alpha = .10" = .10, "alpha = .05 (finalist)" = .05,
+                   "Tukey level (alpha = .0064)" = alpha_tukey, "alpha = .001" = .001)
+imap(cutoff_alphas, \(a, nm) {
+  W <- model_order(c(.50, .30, .20), md_cut, alpha = a)(top_cut, seq_len(n),
+                                                         train = seq_len(n))
+  tibble(cutoff = nm,
+         split = apply(W, 1, \(w) paste(round(100 * sort(w[w > 0], decreasing = TRUE)),
+                                        collapse = "/")))
+}) |>
+  list_rbind() |>
+  count(cutoff, split) |>
+  mutate(pct = round(n / sum(n), 3), .by = cutoff) |>
+  select(-n) |>
+  pivot_wider(names_from = cutoff, values_from = pct, values_fill = 0) |>
+  print(width = Inf)
+```
+
+Results when added:
+
+-   **A stricter cutoff is slightly worse.** Against the finalist, the Tukey-level cutoff
+    scores -0.005 pooled (-0.008 to -0.002) and -0.003 informal (-0.006 to 0.000), and
+    alpha = .001 scores -0.008 and -0.007 (intervals exclude zero). Scores fall steadily
+    as the cutoff tightens.
+-   **Looser cutoffs and no tiers are level with the finalist.** alpha = .10 is +0.001
+    pooled and 0.000 informal, and no tiers is +0.002 and +0.001 (intervals include
+    zero), consistent with Section 17.
+-   **Why**: a stricter cutoff makes more people's top tones share weight evenly. On the
+    full-sample fit, 50/30/20 falls from 24% of respondents at .05 to 12% at the Tukey
+    level, and 33/33/33 rises from 7% to 13%. When the model's best guess is right more
+    often than not, even weak evidence of an order is worth acting on, and ties spread
+    weight onto tones that are slightly worse on average.
+-   **Recommendation**: keep alpha = .05. The unadjusted cutoff is a decision rule, not a test
+    reported as a finding; adjusted p-values (Tukey) are the ones to report when
+    describing the pairwise contrasts themselves (Section 14).
+
+# 31. Model Order: Non-Linear Preference Slopes
+
+Added 2026-11-23. The finalist lets each tone's predicted rating rise in a straight line
+with `pref_dev` (the tone's preference minus the respondent's mean preference). Four
+non-linear versions are added to it as extra fixed terms (`extra_terms` in
+`model_order()`), keeping the linear slopes, tiers and 50/30/20:
+
+-   **Hinge (asymmetric)**: `tone:pmax(pref_dev, 0)`, a separate change in each tone's
+    slope above the respondent's own mean, so liking a tone more than one's average can
+    count differently from liking it less (+5 terms).
+-   **Quadratic, shared**: `I(pref_dev^2)`, one curvature for every tone (+1 term).
+-   **Quadratic per tone**: `tone:I(pref_dev^2)` (+5 terms).
+-   **Spline per tone**: a natural cubic spline in `pref_dev` for each tone, 3 df, with
+    interior knots at the tertiles of the person-tone deviations and boundary knots at
+    their 1st and 99th percentiles (the curve is linear beyond them). The knots are fixed
+    numbers so held-out predictions use the same basis; they are set from the
+    preferences of all respondents (predictors only, no ratings). The spline's linear
+    part duplicates the existing slopes, so lme4 drops the redundant columns (+10 terms).
+
+Deviations are skewed: half are within 0.5 of zero, dislikes reach about -4.4 and likes
+about +3.6, so most of the information about curvature is near the middle.
+
+```{r}
+#| label: Nonlinear Terms
+dev_all <- as.vector(sweep(P, 1, rowMeans(P)))
+round(quantile(dev_all, c(0, .01, .05, 1 / 3, .5, 2 / 3, .95, .99, 1)), 2)
+
+spline_knots <- round(quantile(dev_all, c(1 / 3, 2 / 3), names = FALSE), 3)
+spline_bounds <- round(quantile(dev_all, c(.01, .99), names = FALSE), 3)
+nonlinear_terms <- c(
+  "Hinge (asymmetric)"   = "tone:pmax(pref_dev, 0)",
+  "Quadratic, shared"    = "I(pref_dev^2)",
+  "Quadratic per tone"   = "tone:I(pref_dev^2)",
+  "Spline per tone"      = sprintf(
+    "tone:splines::ns(pref_dev, knots = c(%s), Boundary.knots = c(%s))",
+    paste(spline_knots, collapse = ", "), paste(spline_bounds, collapse = ", ")))
+nonlinear_terms
+```
+
+## Full sample: is there curvature at all?
+
+Likelihood-ratio tests of each version against the finalist's model, fitted by maximum
+likelihood to every respondent. A significant test means the shape is detectable; it
+does not mean it changes anyone's tone order.
+
+```{r}
+#| label: Nonlinear Full Sample
+nonlinear_lrt <- imap(model_data, \(md, style_nm) {
+  base_rhs <- paste("tone * pref_dev + pref_mean + context",
+                    if (n_distinct(md$style) > 1) "+ style" else "")
+  re <- "+ (1 | subid) + (1 | subid:tone)"
+  m0 <- lme4::lmer(as.formula(paste("rating_num ~", base_rhs, re)), data = md, REML = FALSE)
+  imap(nonlinear_terms, \(term, nm) {
+    m1 <- suppressMessages(lme4::lmer(as.formula(paste("rating_num ~", base_rhs, "+", term, re)),
+                                      data = md, REML = FALSE))
+    a <- anova(m0, m1)
+    tibble(styles = style_nm, version = nm, extra_terms = length(lme4::fixef(m1)) - length(lme4::fixef(m0)),
+           chisq = a$Chisq[2], df = a$Df[2], p = a$`Pr(>Chisq)`[2],
+           aic_change = AIC(m1) - AIC(m0), bic_change = BIC(m1) - BIC(m0))
+  }) |> list_rbind()
+}) |> list_rbind()
+nonlinear_lrt |>
+  mutate(across(c(chisq, aic_change, bic_change), \(x) round(x, 1)), p = signif(p, 3)) |>
+  print(width = Inf)
+
+# The hinge in the informal model: each tone's slope below and above the respondent's
+# own mean preference
+m_hinge <- lme4::lmer(rating_num ~ tone * pref_dev + pref_mean + context + tone:pmax(pref_dev, 0) +
+                        (1 | subid) + (1 | subid:tone), data = model_data[["Informal only"]])
+b_h <- lme4::fixef(m_hinge)
+slope_below <- b_h["pref_dev"] + c(0, b_h[paste0("tone", tone_levels[-1], ":pref_dev")])
+slope_change <- b_h[paste0("tone", tone_levels, ":pmax(pref_dev, 0)")]
+tibble(tone = tone_levels, slope_below_mean = slope_below, slope_above_mean = slope_below + slope_change) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+## Held-out scores
+
+```{r}
+#| label: Nonlinear Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+nonlinear_methods <- imap(model_data, \(md, style_nm) c(
+  list("Even split (all five)"  = fixed(rep(1 / 5, 5)),
+       "Model order (finalist)" = model_order(c(.50, .30, .20), md)),
+  map(nonlinear_terms, \(term) model_order(c(.50, .30, .20), md, extra_terms = term))))
+
+nonlinear_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(nonlinear_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out metrics (metrics_vs_even() is defined in Section 15)
+imap(nonlinear_evaluated, \(e, style_nm) {
+  map(set_names(names(nonlinear_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Each version minus the finalist, with 95% respondent bootstrap intervals. `pct_changed`
+is the share of respondents whose held-out expected rating differs from the finalist's.
+
+```{r}
+#| label: Nonlinear Paired
+imap(nonlinear_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(names(nonlinear_terms), \(nm) {
+    d <- e$values[, nm] - e$values[, "Model order (finalist)"]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    tibble(styles = style_nm, method = nm, diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_changed = mean(abs(d) > 1e-9))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Results when added:
+
+-   **No curvature is detectable.** On the full sample no version improves the fit
+    (likelihood-ratio p = .20 to .87), and every one raises AIC and BIC. The hinge's
+    apparent asymmetries (e.g. value affirmation 0.19 below the respondent's mean vs 0.35
+    above it, informal) are within noise (p = .83 for all five together).
+-   **Held out, the extra flexibility costs a little.** Against the finalist: hinge
+    -0.004 pooled and -0.006 informal, quadratic per tone -0.004 and -0.009, spline per
+    tone -0.007 and -0.010 (intervals exclude zero for most). The shared quadratic, the
+    only one-term version, is level (-0.001 and 0.000).
+-   **Why**: the extra terms fit noise, and the noise changes 46% to 70% of respondents'
+    rotations. With most preference deviations within half a point of zero, there is
+    little information about the shape of the slopes beyond a straight line.
+-   **Recommendation**: keep linear slopes.
+
+# 32. Model Order Without Random Effects
+
+Added 2026-11-23. The finalist is a mixed model, but its held-out predictions use only
+the fixed effects. Random effects still matter in two ways. They change how the fixed
+effects are estimated (generalized rather than ordinary least squares). They also set the
+covariance the tier tests use, because they model the correlation among each respondent's
+ratings. Here the same fixed part is fitted by ordinary least squares (`lm()`, with
+`random_effects = FALSE` in `model_order()`), with and without the tone x demographic
+terms. Ordinary least squares treats every rating as independent, so its standard errors
+ignore that a respondent's ratings are correlated. A third version keeps the OLS
+estimates but uses standard errors clustered by respondent (`cluster_se = TRUE`), so the
+estimates and the covariance can be compared separately.
+
+## Full sample: estimates and standard errors
+
+Each tone's predicted rating at the respondent's mean preference (`pref_dev = 0`), its
+preference slope, and the standard error of each under the three covariances (informal
+ratings).
+
+```{r}
+#| label: No RE Full Sample
+md_inf <- model_data[["Informal only"]]
+rhs_fin <- "tone * pref_dev + pref_mean + context"
+m_mixed <- lme4::lmer(as.formula(paste("rating_num ~", rhs_fin, "+ (1 | subid) + (1 | subid:tone)")),
+                      data = md_inf)
+m_ols <- lm(as.formula(paste("rating_num ~", rhs_fin)), data = md_inf)
+covs <- list(mixed = as.matrix(vcov(m_mixed)), ols = vcov(m_ols),
+             ols_cluster = sandwich::vcovCL(m_ols, cluster = ~subid, type = "HC1"))
+
+# Contrast rows: each tone's intercept (at pref_dev = 0, mean pref_mean, first context)
+# and each tone's slope
+b_names <- names(lme4::fixef(m_mixed))
+L_int <- L_slope <- matrix(0, length(tone_levels), length(b_names),
+                           dimnames = list(tone_levels, b_names))
+L_int[, "(Intercept)"] <- 1
+L_int[, "pref_mean"] <- mean(md_inf$pref_mean)
+L_slope[, "pref_dev"] <- 1
+for (t in tone_levels[-1]) {
+  L_int[t, paste0("tone", t)] <- 1
+  L_slope[t, paste0("tone", t, ":pref_dev")] <- 1
+}
+est <- list(mixed = lme4::fixef(m_mixed), ols = coef(m_ols)[b_names])
+se_of <- \(L, V) sqrt(diag(L %*% V %*% t(L)))
+tibble(tone = tone_levels,
+       mean_mixed = drop(L_int %*% est$mixed), mean_ols = drop(L_int %*% est$ols),
+       se_mean_mixed = se_of(L_int, covs$mixed), se_mean_ols = se_of(L_int, covs$ols),
+       se_mean_cluster = se_of(L_int, covs$ols_cluster),
+       slope_mixed = drop(L_slope %*% est$mixed), slope_ols = drop(L_slope %*% est$ols),
+       se_slope_mixed = se_of(L_slope, covs$mixed), se_slope_ols = se_of(L_slope, covs$ols),
+       se_slope_cluster = se_of(L_slope, covs$ols_cluster)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+
+# Standard error of the tone differences the tier walk tests (equal-preference
+# respondent, each pair of tones), averaged over pairs, under each covariance
+pairs <- combn(tone_levels, 2)
+map_dbl(covs, \(V) mean(apply(pairs, 2, \(pr) {
+  cvec <- L_int[pr[1], ] - L_int[pr[2], ]
+  sqrt(drop(t(cvec) %*% V %*% cvec))
+}))) |> round(3)
+```
+
+## Held-out scores
+
+```{r}
+#| label: No RE Evaluate
+# Re-set the seed so this section's folds and bootstrap do not depend on anything above.
+# The folds are the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+no_re_methods <- map(model_data, \(md) list(
+  "Even split (all five)"                 = fixed(rep(1 / 5, 5)),
+  "Model order (finalist)"                = model_order(c(.50, .30, .20), md),
+  "Mixed + demographics"                  = model_order(c(.50, .30, .20), md, demographics = TRUE),
+  "OLS"                                   = model_order(c(.50, .30, .20), md, random_effects = FALSE),
+  "OLS + demographics"                    = model_order(c(.50, .30, .20), md, demographics = TRUE,
+                                                        random_effects = FALSE),
+  "OLS, clustered SEs"                    = model_order(c(.50, .30, .20), md, random_effects = FALSE,
+                                                        cluster_se = TRUE),
+  "OLS + demographics, clustered SEs"     = model_order(c(.50, .30, .20), md, demographics = TRUE,
+                                                        random_effects = FALSE, cluster_se = TRUE)))
+
+no_re_evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(no_re_methods[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Held-out metrics (metrics_vs_even() is defined in Section 15)
+imap(no_re_evaluated, \(e, style_nm) {
+  map(set_names(names(no_re_methods[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Each version minus the finalist, with 95% respondent bootstrap intervals. `pct_changed`
+is the share of respondents whose held-out expected rating differs from the finalist's;
+`pct_503020` is the share whose held-out rotation (in every repeat) is an untied 50/30/20,
+i.e. the top three tones fell in three separate tiers.
+
+```{r}
+#| label: No RE Paired
+imap(no_re_evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(setdiff(names(no_re_methods[[style_nm]]), "Even split (all five)"), \(nm) {
+    d <- e$values[, nm] - e$values[, "Model order (finalist)"]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    W <- e$weights[[nm]]
+    untied <- apply(W, 1, \(w) isTRUE(all.equal(unname(sort(w, decreasing = TRUE)[1:3]), c(.5, .3, .2))))
+    tibble(styles = style_nm, method = nm, diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           pct_changed = mean(abs(d) > 1e-9), pct_503020 = mean(untied))
+  }) |> list_rbind()
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+Results when added:
+
+-   **The random effects help a little, through the estimates rather than the tiers.**
+    Against the finalist, OLS is -0.002 pooled (-0.005 to 0.001) and -0.008 informal
+    (-0.014 to -0.003), and changes about half of respondents' rotations. With clustered
+    standard errors it is -0.005 and -0.010.
+-   **The tier tests barely change.** The person intercept cancels when two tones are
+    compared within one respondent, so OLS standard errors for tone differences are no
+    smaller than the mixed model's (0.050 vs 0.048 on average, equal-preference
+    respondent). Only the slope standard errors are too small under OLS (about 0.04 vs
+    0.06 clustered). The share of respondents with an untied 50/30/20 in every repeat is
+    similar: 9% (finalist), 7% (OLS), 6% (OLS clustered), informal.
+-   **What differs is the slopes.** OLS spreads the preference slopes less: self-efficacy
+    0.11 vs 0.06 and legitimizing 0.10 vs 0.06 (mixed), norms 0.30 vs 0.35 (full sample,
+    informal). The tone means are within 0.02.
+-   **Demographics hurt with or without random effects.** OLS + demographics is -0.017
+    pooled and -0.028 informal, about the same as the mixed model with demographics
+    (-0.017 and -0.023), and changes almost 90% of rotations.
+-   **Recommendation**: keep the mixed model without demographics.
+
+# 33. Who Is Worse Off Under the Finalist?
+
+Added 2026-11-23. The finalist (informal, 50/30/20 with tiers) leaves an estimated 19% of
+respondents worse off than an even rotation and 2% clearly worse off (at least
+`harm_threshold` below). Those shares come from the spread of true gains; no single
+person's true gain is known. This section looks at individuals in two ways:
+
+-   **Observed held-out gain**: the person's expected rating under their held-out
+    rotation minus their even-split rating. It includes rating noise (three messages per
+    tone), so it overstates the tails.
+-   **Posterior probability of being worse off**: each observed gain shrunk toward the
+    mean gain by how noisy it is (normal-normal empirical Bayes, using the same true-gain
+    SD as `metrics_vs_even()`), giving each person's probability that their true gain is
+    below 0 or below `-harm_threshold`. These average to the shares above.
+
+"Should have gotten" is the best case: 50/30/20 to the person's own three highest-rated
+tones. It reads the same ratings it is scored on, so it is an optimistic benchmark, not
+an achievable target.
+
+```{r}
+#| label: Worse Off Evaluate
+# Re-set the seed so this section's folds do not depend on anything above. The folds are
+# the same as above (the first draw after the seed).
+set.seed(102030)
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+wo_style <- style_data[["Informal only"]]
+wo_md <- model_data[["Informal only"]]
+wo_methods <- list(
+  "Even split (all five)"   = fixed(rep(1 / 5, 5)),
+  "Model order (finalist)"  = model_order(c(.50, .30, .20), wo_md),
+  "Own order top 3"         = own_top_three(c(.50, .30, .20), ties = "sample"),
+  "Fixed top 3 (50/30/20)"  = fixed(c(.50, .30, .20)),
+  "Best case (own ratings)" = best_case_top_three(wo_style$M, c(.50, .30, .20)))
+wo_eval <- evaluate_methods(wo_methods, wo_style$M, folds, cv_repeats)
+
+# Each respondent's observed gain and posterior probability of being (clearly) worse off
+wo_gain <- wo_eval$values[, "Model order (finalist)"] - wo_eval$values[, "Even split (all five)"]
+W_fin <- wo_eval$weights[["Model order (finalist)"]]
+wo_noise <- wo_style$sd_resid^2 / wo_style$n_per_tone * rowSums((W_fin - 1 / 5)^2)
+tau2 <- max(var(wo_gain) - mean(wo_noise), 0)
+post_mean <- mean(wo_gain) + tau2 / (tau2 + wo_noise) * (wo_gain - mean(wo_gain))
+post_sd <- sqrt(tau2 * wo_noise / (tau2 + wo_noise))
+
+# Short rotation labels, largest weight first (weights averaged over the repeats in which
+# the respondent was held out, so a few are mixtures of two rotations)
+tone_abbr <- c(legitimizing = "Leg", self_efficacy = "SE", acknowledging = "Ack",
+               value_affirmation = "VA", norms = "Nor")
+short_rotation <- function(w) {
+  k <- which(w > 1e-6); k <- k[order(-w[k])]
+  paste(paste0(tone_abbr[names(w)[k]], round(100 * w[k])), collapse = " ")
+}
+M_inf <- wo_style$M
+own_top_col <- apply(M_inf, 1, which.max)   # first tone in tone_levels order on ties
+survey_order <- raw_panel |>
+  transmute(subid, pref_order = if_else(tone_order < message_order, "prefs_first", "messages_first"))
+wo <- wo_md |>
+  distinct(subid, dem_sex, dem_ethnicity, dem_orientation, dem_minority, dem_age, dem_edu,
+           dem_income_10k) |>
+  mutate(dem_age = dem_age * 10 + 50) |>   # back to years
+  arrange(subid) |>
+  left_join(survey_order, by = "subid") |>
+  mutate(gain = wo_gain,
+         p_worse = pnorm(0, post_mean, post_sd),
+         p_clearly = pnorm(-harm_threshold, post_mean, post_sd),
+         status = case_when(gain < -harm_threshold ~ "clearly worse",
+                            gain < 0 ~ "worse",
+                            abs(gain) < 1e-9 ~ "no change",
+                            TRUE ~ "better"),
+         got = apply(W_fin, 1, short_rotation),
+         best = apply(wo_eval$weights[["Best case (own ratings)"]], 1, short_rotation),
+         own_top = tone_levels[own_top_col],
+         weight_on_own_top = W_fin[cbind(seq_len(n), own_top_col)],
+         rating_range = apply(M_inf, 1, \(r) max(r) - min(r)),
+         flat_ratings = rating_range < 1e-9,
+         flat_prefs = apply(P, 1, \(p) n_distinct(p) == 1),
+         # Do stated preferences point the same way as ratings? (NA when either is flat)
+         pref_rating_cor = map_dbl(seq_len(n), \(i) {
+           if (sd(P[i, ]) == 0 || sd(M_inf[i, ]) == 0) NA_real_ else cor(P[i, ], M_inf[i, ])
+         }))
+stopifnot(identical(wo$subid, ids))
+
+wo |>
+  summarise(n = n(), obs_share = n / nrow(wo), mean_gain = mean(gain),
+            mean_p_worse = mean(p_worse), mean_p_clearly = mean(p_clearly), .by = status) |>
+  arrange(mean_gain) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+# The posterior probabilities average to the estimated shares
+c(p_worse = mean(wo$p_worse), p_clearly = mean(wo$p_clearly)) |> round(3)
+```
+
+## What they got and what they rated highest
+
+```{r}
+#| label: Worse Off Rotations
+# Profile of each group: does the person's stated preference order match their ratings,
+# how much weight did the finalist put on their highest-rated tone, and how much their
+# ratings vary across tones
+wo |>
+  summarise(n = n(), mean_gain = mean(gain),
+            share_cor_negative = mean(pref_rating_cor < 0, na.rm = TRUE),
+            pref_rating_cor = mean(pref_rating_cor, na.rm = TRUE),
+            weight_on_own_top = mean(weight_on_own_top),
+            rating_range = mean(rating_range), flat_ratings = mean(flat_ratings),
+            flat_prefs = mean(flat_prefs), .by = status) |>
+  arrange(mean_gain) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+
+# Highest-rated tone (row %): worse off (observed gain below 0) vs everyone else
+wo |>
+  mutate(worse_off = gain < 0) |>
+  count(worse_off, own_top) |>
+  mutate(pct = round(100 * n / sum(n), 1), .by = worse_off) |>
+  select(-n) |>
+  pivot_wider(names_from = own_top, values_from = pct, values_fill = 0)
+
+# The rotations the worse off got, against everyone
+wo |>
+  summarise(worse_off = sum(gain < 0), everyone = n(), .by = got) |>
+  mutate(pct_of_worse_off = round(100 * worse_off / sum(worse_off), 1),
+         pct_of_everyone = round(100 * everyone / sum(everyone), 1),
+         share_worse_off = round(worse_off / everyone, 2)) |>
+  arrange(desc(worse_off)) |>
+  head(8)
+
+# Everyone clearly worse off (observed): what they got and what they rated highest
+wo |>
+  filter(status == "clearly worse") |>
+  arrange(gain) |>
+  select(gain, p_worse, got, best, own_top, pref_rating_cor) |>
+  mutate(across(where(is.double), \(x) round(x, 2))) |>
+  print(n = Inf, width = Inf)
+
+# Would another method have served the worse off better? Mean gain over the even split
+# within each group
+wo_eval$values |>
+  as_tibble() |>
+  mutate(across(everything(), \(v) v - wo_eval$values[, "Even split (all five)"])) |>
+  select(-`Even split (all five)`) |>
+  mutate(status = wo$status) |>
+  summarise(n = n(), across(-n, mean), .by = status) |>
+  arrange(`Model order (finalist)`) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(width = Inf)
+```
+
+## Demographic groups and survey order
+
+For each grouping: the observed share worse off and clearly worse off, the mean
+posterior probabilities, and the mean gain. `fisher_p` tests whether the observed
+worse-off share differs between levels (simulated p-value); `welch_p` tests the mean
+gain. Neither is adjusted for the five groupings tested.
+
+```{r}
+#| label: Worse Off Groups
+wo_groups <- c("dem_sex", "dem_ethnicity", "dem_orientation", "dem_minority", "pref_order")
+map(wo_groups, \(v) {
+  lv <- as.character(wo[[v]])
+  fisher_p <- fisher.test(table(lv, wo$gain < 0), simulate.p.value = TRUE, B = 20000)$p.value
+  welch_p <- oneway.test(wo$gain ~ factor(lv))$p.value
+  wo |>
+    mutate(level = lv) |>
+    summarise(n = n(), worse_obs = mean(gain < 0), clearly_obs = mean(gain < -harm_threshold),
+              p_worse = mean(p_worse), p_clearly = mean(p_clearly), gain = mean(gain),
+              .by = level) |>
+    mutate(variable = v, .before = 1, fisher_p = fisher_p, welch_p = welch_p)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+
+# Age, education and income: means among the worse off vs everyone else, and the
+# correlation with gain
+map(c("dem_age", "dem_edu", "dem_income_10k"), \(v) {
+  z <- as.numeric(wo[[v]])
+  tibble(variable = v, worse_off = mean(z[wo$gain < 0], na.rm = TRUE),
+         others = mean(z[wo$gain >= 0], na.rm = TRUE),
+         cor_with_gain = cor(z, wo$gain, use = "complete.obs"),
+         p = cor.test(z, wo$gain)$p.value)
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Survey order: same mean gain, different spread?
+wo |>
+  summarise(n = n(), mean_gain = mean(gain), sd_gain_observed = sd(gain),
+            pref_rating_cor = mean(pref_rating_cor, na.rm = TRUE), .by = pref_order) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+var.test(gain ~ pref_order, data = wo)$p.value |> round(4)
+```
+
+Results when added (informal, finalist):
+
+-   **Who**: 94 respondents (22%) have an observed held-out gain below zero and 20 (5%)
+    are at least 0.25 below. Rating noise inflates both: the 20 clearly worse off each
+    have only a 55% to 78% posterior probability of truly being worse off at all, and the
+    posterior probabilities put 1.5% clearly worse off.
+-   **What they rated highest**: tones the finalist rarely assigns. Among the worse off,
+    the highest-rated tone is acknowledging for 33% and norms for 33% (8% and 23% among
+    everyone else), and self-efficacy or value affirmation for only 11% (51% among
+    everyone else). The finalist put 7% of their weight on their highest-rated tone,
+    against 31% for the better off.
+-   **Their stated preferences point the wrong way**: the correlation between a person's
+    five preferences and their five tone ratings averages -0.21 among the worse off and
+    +0.38 among the better off (negative for 69% vs 19%). No method built on stated
+    preferences can find them: own order top 3 also leaves them worse off (-0.27 for the
+    clearly worse off, -0.07 for the worse off). Fixed top 3 hurts the clearly worse off
+    less (-0.14) because it ignores their preferences.
+-   **What they got**: the same common rotations as everyone else. The most common
+    rotation (SE40 VA40 Leg20) is 19% of the worse off and 27% of everyone, so no single
+    rotation drives the harm.
+-   **Demographics**: no group is over-represented. Worse-off shares by sex, ethnicity,
+    orientation and minority status differ by at most 8 points (all p > .08), and the
+    posterior shares by at most 2 points. Where there is a gap it runs against the
+    concern: white-only respondents are slightly more often worse off than others (25% vs
+    17%, p = .08). Respondents with "other" orientation are more often clearly worse off
+    by observed gain (8% vs 4%, 4 people), but their posterior share is the same (1.6% vs
+    1.5%). Age, education and income are unrelated to gain (|r| ≤ .05).
+-   **Survey order**: respondents who answered the preference survey first are more
+    often worse off (27% vs 18%, p = .02) with the same mean gain (0.19), because their
+    gains spread more in both directions (observed SD 0.35 vs 0.28, p < .001). The
+    posterior probabilities above use one true-gain SD for everyone, which hides this
+    (20% vs 17%); with a true-gain SD estimated within each order (next chunk) the gap is
+    larger, 24% vs 12% (difference 3 to 23 points), and 5% vs 0.4% clearly worse off.
+-   **Why the spread differs**: prefs-first respondents' ratings differ more between
+    tones (SD across their five tone means 0.69 vs 0.57, p = .002) while their stated
+    preferences differ less (0.77 vs 0.88, p = .05; flat preferences 17% vs 10%). Their
+    rotations are no further from even (p = .47); they get 40/40/20 more often (39% vs
+    31%) and an untied 50/30/20 less often (6% vs 12%). With rating spread and distance
+    from even controlled, survey order no longer predicts the size of the gain (p = .52):
+    the same rotations meet more varied ratings, so they win and lose by more.
+    Preference-rating agreement is about the same in both orders (0.26 vs 0.23).
+
+Survey order in detail: the true-gain SD and the worse- and better-off shares estimated
+within each order, with 95% bootstrap intervals, and where the extra spread comes from.
+
+```{r}
+#| label: Worse Off Survey Order
+order_shares <- function(i) {
+  sd_t <- sqrt(max(var(wo_gain[i]) - mean(wo_noise[i]), 1e-12))
+  m <- mean(wo_gain[i])
+  c(true_sd = sd_t, pct_worse = pnorm(0, m, sd_t), pct_clearly = pnorm(-harm_threshold, m, sd_t),
+    pct_better = 1 - pnorm(0, m, sd_t), pct_clearly_better = 1 - pnorm(harm_threshold, m, sd_t))
+}
+order_rows <- split(seq_len(n), wo$pref_order)
+order_boot <- map(seq_len(n_boot), \(b) map(order_rows, \(i) order_shares(sample(i, replace = TRUE))))
+imap(order_rows, \(i, o) {
+  est <- order_shares(i)
+  boot <- map(order_boot, o) |> do.call(what = rbind)
+  tibble(pref_order = o, n = length(i), measure = names(est), estimate = est,
+         ci_low = apply(boot, 2, quantile, .025), ci_high = apply(boot, 2, quantile, .975),
+         observed = c(sd(wo_gain[i]), mean(wo_gain[i] < 0), mean(wo_gain[i] < -harm_threshold),
+                      mean(wo_gain[i] > 0), mean(wo_gain[i] > harm_threshold)))
+}) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+# Prefs first minus messages first
+map(order_boot, \(b) b$prefs_first - b$messages_first) |>
+  do.call(what = rbind) |>
+  apply(2, quantile, c(.025, .975)) |>
+  round(3)
+
+# Where the spread comes from: how much ratings and preferences vary across the five
+# tones, and how far the rotation is from even
+wo <- wo |>
+  mutate(rating_sd = apply(M_inf, 1, sd), pref_sd = apply(P, 1, sd),
+         weight_dist = sqrt(rowSums((W_fin - 1 / 5)^2)),
+         tie_404020 = apply(W_fin, 1, \(w) isTRUE(all.equal(unname(sort(w, TRUE)[1:3]), c(.4, .4, .2)))),
+         untied_503020 = apply(W_fin, 1, \(w) isTRUE(all.equal(unname(sort(w, TRUE)[1:3]), c(.5, .3, .2)))))
+wo |>
+  summarise(n = n(), rating_sd = mean(rating_sd), pref_sd = mean(pref_sd),
+            flat_prefs = mean(flat_prefs), weight_dist = mean(weight_dist),
+            tie_404020 = mean(tie_404020), untied_503020 = mean(untied_503020), .by = pref_order) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+map_dbl(c(rating_sd = "rating_sd", pref_sd = "pref_sd", weight_dist = "weight_dist"),
+        \(v) t.test(wo[[v]] ~ wo$pref_order)$p.value) |> signif(3)
+# Size of the gain (either direction): survey order alone, then with rating spread and
+# distance from even
+summary(lm(abs(gain) ~ pref_order, data = wo))$coefficients |> round(3)
+summary(lm(abs(gain) ~ pref_order + rating_sd + weight_dist, data = wo))$coefficients |> round(3)
+```
+
+## Data quality
+
+Are the worse off, and the respondents whose preferences run against their ratings,
+lower-quality responders? The suspicion index (`eda/4_suspicion_index.qmd`) already
+removed everyone scoring 2 or more, so every respondent here scores 0 or 1. Its
+components are compared below, with timing and reCAPTCHA. `tone_sus` flags straightlined
+preferences, so it is mechanically tied to gains of exactly zero and to having no
+preference-rating correlation.
+
+Two checks don't use the index:
+
+-   **Profile reliability**: the correlation between a person's five informal tone means
+    and their five formal tone means, which are separate ratings of separate messages.
+    It is low when a person's ratings barely differ by tone, or when they respond
+    inconsistently.
+-   **Replication**: the preference-rating correlation recomputed on formal messages.
+    If the informal mismatch were a stable reversal, it would repeat there.
+
+```{r}
+#| label: Worse Off Quality
+M_formal <- panel_long |>
+  filter(style == "formal", subid %in% ids) |>
+  summarise(r = mean(rating_num), .by = c(subid, tone)) |>
+  pivot_wider(names_from = tone, values_from = r) |>
+  arrange(subid)
+stopifnot(identical(M_formal$subid, ids))
+M_formal <- as.matrix(M_formal[, tone_levels])
+safe_cor <- \(a, b) if (sd(a) == 0 || sd(b) == 0) NA_real_ else cor(a, b)
+sus_cols <- c("suspicion_index", "ip_sus", "tone_sus", "duration_sus", "captcha_sus", "audit_sus",
+              "gps_sus", "grocery_sus")
+quality <- raw_panel |>
+  arrange(subid) |>
+  transmute(subid, across(all_of(sus_cols)), duration_mins, q_recaptcha_score,
+            secs_per_message = rowSums(across(matches("^x[0-9]_(hi|hd|li)_timing_page_submit$")),
+                                       na.rm = TRUE) / 30,
+            pref_page_secs = tone_timing_page_submit)
+stopifnot(identical(quality$subid, ids))
+wo_q <- bind_cols(wo, select(quality, -subid)) |>
+  mutate(profile_rel = map_dbl(seq_len(n), \(i) safe_cor(M_inf[i, ], M_formal[i, ])),
+         cor_formal = map_dbl(seq_len(n), \(i) safe_cor(P[i, ], M_formal[i, ])),
+         cor_sign = case_when(is.na(pref_rating_cor) ~ "none (flat)",
+                              pref_rating_cor < 0 ~ "negative", TRUE ~ "positive"))
+
+quality_summary <- function(df, by) {
+  df |>
+    summarise(n = n(), across(all_of(sus_cols), \(v) mean(v > 0)),
+              duration_mins = median(duration_mins), secs_per_message = median(secs_per_message),
+              recaptcha = mean(q_recaptcha_score, na.rm = TRUE),
+              profile_rel = mean(profile_rel, na.rm = TRUE),
+              cor_formal = mean(cor_formal, na.rm = TRUE), .by = {{ by }}) |>
+    mutate(across(where(is.double), \(x) round(x, 3)))
+}
+quality_summary(wo_q, status) |> arrange(match(status, c("clearly worse", "worse", "no change", "better"))) |>
+  print(width = Inf)
+quality_summary(wo_q, cor_sign) |> print(width = Inf)
+
+# Tests: worse off (observed gain below 0) vs everyone else, and negative vs positive
+# correlation (flat profiles left out)
+quality_tests <- function(df, group) {
+  g <- df[[group]]
+  bind_rows(
+    map(sus_cols, \(v) tibble(measure = v, test = "Fisher",
+      p = tryCatch(fisher.test(table(df[[v]] > 0, g))$p.value, error = \(e) NA_real_))),
+    map(c("duration_mins", "secs_per_message", "q_recaptcha_score", "profile_rel"), \(v)
+      tibble(measure = v, test = "Wilcoxon", p = wilcox.test(df[[v]] ~ g)$p.value))) |>
+    mutate(p = round(p, 3))
+}
+left_join(quality_tests(mutate(wo_q, worse_off = gain < 0), "worse_off") |> rename(p_worse_off = p),
+          quality_tests(filter(wo_q, cor_sign != "none (flat)") |> mutate(neg = cor_sign == "negative"), "neg") |>
+            rename(p_negative_cor = p),
+          by = c("measure", "test"))
+
+# Dropping everyone with suspicion index 1
+wo_q |>
+  summarise(n = n(), worse_off = mean(gain < 0), clearly_worse = mean(gain < -harm_threshold),
+            negative_cor = mean(pref_rating_cor < 0, na.rm = TRUE), mean_gain = mean(gain),
+            .by = suspicion_index) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Replication on formal messages, by the sign of the informal correlation
+wo_q |>
+  filter(cor_sign != "none (flat)", !is.na(cor_formal)) |>
+  summarise(n = n(), informal_cor = mean(pref_rating_cor), formal_cor = mean(cor_formal),
+            formal_negative = mean(cor_formal < 0), .by = cor_sign) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# The preference-rating correlation against the quality measures together
+summary(lm(pref_rating_cor ~ suspicion_index + log(duration_mins) + log(secs_per_message) +
+             profile_rel, data = wo_q))$coefficients |>
+  round(3)
+```
+
+Results when added:
+
+-   **The suspicion index does not pick them out.** 32% of the worse off score 1 against
+    33% of everyone else (p = .90), and 21% of the negative-correlation group against 23%
+    of the positive (p = .68). No component differs (all p > .18). Survey duration,
+    seconds per message and reCAPTCHA scores are the same too (all p > .2). Dropping
+    everyone who scores 1 leaves the shares unchanged: 22.5% worse off among those
+    scoring 0 vs 21.6% among those scoring 1. The high index in the no-change group (64%)
+    is `tone_sus`: people with flat preferences get gains of exactly zero.
+-   **Their tone ratings are less consistent.** Profile reliability averages 0.12 to
+    0.21 among the worse off against 0.41 among the better off (p < .001), and 0.14 for
+    negative against 0.44 for positive correlations (p < .001). Low reliability does not
+    have to mean careless responding: the worse off (not clearly) also have the smallest
+    rating range across tones (1.1 vs 1.7). Many of them barely distinguish the tones, so
+    their tone order is mostly noise from message to message.
+-   **The mismatch only partly replicates.** The negative-correlation group's correlation
+    on formal messages averages +0.06, against +0.36 for the positive group; 53% of them
+    are negative again, against 21%. Their preferences are close to unrelated to their
+    ratings rather than systematically reversed. Some of the informal reversal is noise,
+    and some is a real lack of fit.
+-   **Taken together**: there is no evidence of bad-quality data by the study's own
+    screening, and timing looks normal. The worse off are mostly people whose ratings
+    don't separate the tones reliably, so their stated preferences have little to
+    predict.
+
+## Style instead of tone?
+
+Could style (formal vs informal) matter more than tone for the worse off? Three checks:
+
+-   **Variance components**: a mixed model with person x style and person x tone random
+    effects (pooled styles), fitted separately to the worse off and everyone else. It
+    gives the stable spread of style gaps and of tone differences. A person's
+    informal-minus-formal gap has SD `sqrt(2) * sd_person_style`.
+-   **Stability across contexts**: each person's style gap within each risk context,
+    correlated across people between contexts.
+-   **What a style choice could add**: with true gaps normal, a perfect choice of style
+    gains the mean of max(0, formal - informal) over informal for everyone. The same
+    quantity computed from each person's own ratings is shown for contrast. It picks the
+    better of two noisy means, so it is strongly optimistic.
+
+```{r}
+#| label: Worse Off Style
+style_md <- model_data[["Pooled styles"]] |>
+  left_join(transmute(wo, subid, worse_off = gain < 0), by = "subid")
+style_vc <- function(dat) {
+  m <- lme4::lmer(rating_num ~ tone * style + context + (1 | subid) + (1 | subid:style) +
+                    (1 | subid:tone), data = dat, control = lme4::lmerControl(calc.derivs = FALSE))
+  v <- as.data.frame(lme4::VarCorr(m))
+  gap_mean <- lme4::fixef(m)[["styleinformal"]]
+  gap_sd <- sqrt(2) * v$sdcor[v$grp == "subid:style"]
+  tibble(n = n_distinct(dat$subid), sd_person_tone = v$sdcor[v$grp == "subid:tone"],
+         style_gap_sd = gap_sd, style_gap_mean = gap_mean,
+         pct_truly_prefer_formal = pnorm(0, gap_mean, gap_sd),
+         perfect_style_choice_gain = gap_sd * dnorm(gap_mean / gap_sd) -
+           gap_mean * pnorm(-gap_mean / gap_sd))
+}
+bind_rows(Everyone = style_vc(style_md),
+          `Worse off` = style_vc(filter(style_md, worse_off)),
+          `Everyone else` = style_vc(filter(style_md, !worse_off)), .id = "group") |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Stability: style gap (informal minus formal) per person and context
+style_gap_ctx <- panel_long |>
+  filter(subid %in% ids) |>
+  summarise(r = mean(rating_num), .by = c(subid, context, style)) |>
+  pivot_wider(names_from = style, values_from = r) |>
+  transmute(subid, context, gap = informal - formal) |>
+  pivot_wider(names_from = context, values_from = gap) |>
+  arrange(subid)
+stopifnot(identical(style_gap_ctx$subid, ids))
+round(cor(select(style_gap_ctx, -subid)), 3)
+round(cor(select(style_gap_ctx, -subid)[wo$gain < 0, ]), 3)
+
+# Each person's finalist rotation rated in each style, from their own ratings (optimistic),
+# and whether the formality preference item tracks their style gap
+M_style10 <- panel_long |>
+  filter(subid %in% ids) |>
+  summarise(r = mean(rating_num), .by = c(subid, style, tone)) |>
+  pivot_wider(names_from = c(style, tone), values_from = r) |>
+  arrange(subid)
+stopifnot(identical(M_style10$subid, ids))
+v_inf <- rowSums(W_fin * as.matrix(M_style10[, paste0("informal_", tone_levels)]))
+v_for <- rowSums(W_fin * as.matrix(M_style10[, paste0("formal_", tone_levels)]))
+formality <- distinct(style_md, subid, pref_formality) |> arrange(subid)
+stopifnot(identical(formality$subid, ids))
+wo |>
+  mutate(formal_better = v_for > v_inf, own_ratings_style_gain = pmax(0, v_for - v_inf),
+         style_gap = v_inf - v_for, pref_formality = formality$pref_formality) |>
+  summarise(n = n(), mean_gain = mean(gain), formal_rated_higher = mean(formal_better),
+            own_ratings_style_gain = mean(own_ratings_style_gain),
+            formality_item_cor = cor(pref_formality, style_gap), .by = status) |>
+  arrange(match(status, c("clearly worse", "worse", "no change", "better"))) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+Results when added:
+
+-   **Style preferences are mostly not stable.** Across people, the style gaps in
+    different risk contexts correlate at only 0.02 to 0.11 (-0.12 to 0.09 among the worse
+    off). The stable style gap has SD 0.15 across everyone, against 0.45 for stable tone
+    differences.
+-   **The worse off lean on style a little more, but tone still varies more**: style gap
+    SD 0.19 vs tone 0.29, against 0.13 vs 0.46 for everyone else. They also favour
+    informal more strongly (+0.26 vs +0.14), so informal for everyone already suits them.
+    An estimated 8% of them truly prefer formal.
+-   **A perfect style choice would add about 0.007 points** for the worse off (0.009 for
+    everyone), against tone losses of -0.11 (worse) and -0.34 (clearly worse). Choosing
+    the better style from each person's own ratings appears to recover most of the loss
+    (+0.16 and +0.31), but that is noise: a person's observed style gap (15 vs 15
+    messages) has noise SD about 0.36, more than twice its true spread.
+-   **The formality item does not track anyone's style gap** (r = -0.11 to 0.05).
+-   **Taken together**: style is not what the worse off are missing. Their ratings
+    separate messages weakly on tone and style alike.
