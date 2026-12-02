@@ -140,6 +140,307 @@ plot_ratings_by_tier("legitimizing", panel, rating_by_tone, tier_colors)
 plot_ratings_by_tier("acknowledging", panel, rating_by_tone, tier_colors)
 ```
 
+# Ratings by top-tier preference
+
+How people rated all five tones, grouped by the tone at the top of their preferences.
+Each panel is one group; bars are the group's mean message rating for each tone, with
+95% intervals, and the outlined bar is the tone that defines the group. Tones run in the
+same order in every panel (lowest to highest mean rating in the full sample).
+
+-   **Alone in the top tier**: the tone's preference score is strictly higher than every
+    other tone's.
+-   **Tied in the top tier**: the tone shares the highest score with at least one other
+    tone. Straightliners (all five tied) are excluded. A respondent with a tie appears in
+    the panel of each tied tone.
+
+```{r}
+#| label: Top Tier Groups
+# For each tone, the respondents with it alone at the top of their preferences, and those
+# with it tied at the top (straightliners excluded)
+top_tier <- panel |>
+  select(subid, all_of(pref_cols)) |>
+  pivot_longer(-subid, names_to = "tone", names_prefix = "pref_", values_to = "pref") |>
+  mutate(in_top = pref == max(pref), top_size = sum(in_top), .by = subid) |>
+  filter(in_top, top_size < length(pref_cols))
+
+tone_order <- rating_by_tone |>
+  summarise(mean = mean(rating), .by = tone) |>
+  arrange(mean) |>
+  pull(tone)
+tone_label <- \(x) str_to_sentence(str_replace(x, "_", " "))
+
+# Bar plot of each group's mean rating per tone, one panel per defining tone
+plot_top_tier <- function(groups) {
+  groups |>
+    left_join(rating_by_tone, by = "subid", relationship = "many-to-many",
+              suffix = c("_group", "")) |>
+    summarise(mean = mean(rating), se = sd(rating) / sqrt(n()), n = n_distinct(subid),
+              .by = c(tone_group, tone)) |>
+    mutate(n = max(n), .by = tone_group) |>
+    mutate(panel = paste0(tone_label(tone_group), " (n = ", n, ")"),
+           panel = fct_reorder(panel, match(tone_group, tone_order)),
+           tone = factor(tone, levels = tone_order),
+           defining = tone == tone_group) |>
+    ggplot(aes(x = tone, y = mean, fill = tone)) +
+    geom_col(aes(color = defining, linewidth = defining), show.legend = FALSE) +
+    geom_errorbar(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se), width = 0.25) +
+    geom_text(aes(y = 1.4, label = round(mean, 2)), color = "white", size = 3) +
+    facet_wrap(~panel, nrow = 1) +
+    scale_fill_manual(values = tier_colors) +
+    scale_color_manual(values = c(`TRUE` = "black", `FALSE` = NA)) +
+    scale_linewidth_manual(values = c(`TRUE` = 0.8, `FALSE` = 0)) +
+    scale_x_discrete(labels = tone_label) +
+    coord_cartesian(ylim = c(1, 7)) +
+    scale_y_continuous(breaks = 1:7) +
+    labs(x = "Message tone", y = "Mean message rating (95% CI)") +
+    angled_x_labels
+}
+```
+
+```{r}
+#| label: Top Tier Alone Plot
+#| fig-width: 16
+#| fig-height: 5
+# Respondents with each tone alone in their top preference tier
+top_tier |>
+  filter(top_size == 1) |>
+  select(subid, tone_group = tone) |>
+  plot_top_tier() +
+  labs(title = "Tone alone in the top preference tier")
+```
+
+```{r}
+#| label: Top Tier Tied Plot
+#| fig-width: 16
+#| fig-height: 5
+# Respondents with each tone tied in their top preference tier (straightliners excluded)
+top_tier |>
+  filter(top_size > 1) |>
+  select(subid, tone_group = tone) |>
+  plot_top_tier() +
+  labs(title = "Tone tied in the top preference tier (straightliners excluded)")
+```
+
+# Does a tone out-rate the tone it is preferred over?
+
+For evaluating revisions to the norms rule. For every ordered pair of tones (A, B), take
+the respondents who gave A a strictly higher preference score than B (ties excluded, so
+straightliners never qualify) and ask whether they also rated A's messages higher than
+B's. `diff` is their mean rating of A minus B, tested with a paired t-test; `p_holm` is
+Holm-adjusted across all 20 pairs. `diff_all` is the same difference in the full sample,
+for reference: a pair where `diff` is well above `diff_all` is one where stating the
+preference goes with rating the tone higher.
+
+```{r}
+#| label: Preferred-Over Pairs
+# Respondents who gave `tone` a strictly higher preference score than `other`
+preferred_over <- function(tone, other) {
+  panel |>
+    filter(.data[[paste0("pref_", tone)]] > .data[[paste0("pref_", other)]]) |>
+    pull(subid)
+}
+
+# One row per respondent, one column per tone (mean message rating)
+rating_wide <- rating_by_tone |>
+  pivot_wider(names_from = tone, values_from = rating)
+
+pair_check <- expand_grid(tone = tone_levels, other = tone_levels) |>
+  filter(tone != other) |>
+  mutate(result = map2(tone, other, \(a, b) {
+    d <- rating_wide |> filter(subid %in% preferred_over(a, b))
+    gap <- d[[a]] - d[[b]]
+    tibble(n = nrow(d),
+           rating_tone = mean(d[[a]]),
+           rating_other = mean(d[[b]]),
+           diff = mean(gap),
+           p = t.test(gap)$p.value,
+           diff_all = mean(rating_wide[[a]] - rating_wide[[b]]))
+  })) |>
+  unnest(result) |>
+  mutate(p_holm = p.adjust(p, method = "holm"),
+         out_rates = diff > 0)
+
+pair_check |>
+  mutate(across(c(rating_tone, rating_other, diff, diff_all), \(x) round(x, 2)),
+         across(c(p, p_holm), \(x) signif(x, 2))) |>
+  print(n = Inf, width = Inf)
+```
+
+Box plots of ratings across all tones for each comparison. Each figure is one tone (A);
+its four panels are the respondents who preferred A over each of the other four tones.
+
+```{r}
+#| label: Preferred-Over Plots
+#| fig-width: 16
+#| fig-height: 5
+tone_label <- \(x) str_to_sentence(str_replace(x, "_", " "))
+
+walk(tone_levels, \(a) {
+  others <- setdiff(tone_levels, a)
+  groups <- map(others, \(b) preferred_over(a, b)) |>
+    set_names(paste(tone_label(a), "over", str_to_lower(tone_label(others))))
+  print(plot_ratings_by_groups(groups, rating_by_tone, tier_colors) +
+          labs(title = paste0("Respondents who preferred ", str_to_lower(tone_label(a)),
+                              " over each other tone")))
+})
+```
+
+## By survey order
+
+The same 20 pairs, split by whether the preferences survey came before or after the
+message ratings (`tone_order` and `message_order` in the raw panel). For each order:
+`n`, `diff` and `p` as above (`_pf` = preferences first, `_mf` = messages first).
+`diff_change` is messages-first minus preferences-first, and `p_order` is a Welch t-test
+of whether the gap differs between the two orders, Holm-adjusted across pairs in
+`p_order_holm`. `pattern` flags pairs where the gap is significant (unadjusted p < .05)
+in one order only. A pair can be significant in one order and not the other without the
+orders differing, so read `pattern` together with `p_order`.
+
+```{r}
+#| label: Preferred-Over Pairs by Order
+# Survey order per respondent. format_eda() drops these columns, so they come from the
+# raw panel.
+survey_order <- raw_panel |>
+  transmute(subid,
+            pref_order = case_when(tone_order < message_order ~ "prefs_first",
+                                   tone_order > message_order ~ "messages_first"))
+
+# Paired t-test p-value, or NA when there are too few respondents or no variation
+safe_p <- \(x) if (length(x) > 2 && sd(x) > 0) t.test(x)$p.value else NA_real_
+
+# The rating gap (tone minus other) among `ids`, within each survey order, and whether it
+# differs between the orders
+gap_by_order <- function(ids, a, b) {
+  d <- rating_wide |>
+    filter(subid %in% ids) |>
+    left_join(survey_order, by = "subid") |>
+    mutate(gap = .data[[a]] - .data[[b]])
+  pf <- d$gap[d$pref_order %in% "prefs_first"]
+  mf <- d$gap[d$pref_order %in% "messages_first"]
+  tibble(n_pf = length(pf), diff_pf = mean(pf), p_pf = safe_p(pf),
+         n_mf = length(mf), diff_mf = mean(mf), p_mf = safe_p(mf),
+         diff_change = mean(mf) - mean(pf),
+         p_order = if (length(pf) > 2 && length(mf) > 2) t.test(mf, pf)$p.value else NA_real_)
+}
+
+# Which order(s) show a significant gap (unadjusted p < .05)
+order_pattern <- function(diff_pf, p_pf, diff_mf, p_mf) {
+  sig_pf <- !is.na(p_pf) & p_pf < .05
+  sig_mf <- !is.na(p_mf) & p_mf < .05
+  case_when(sig_pf & sig_mf & sign(diff_pf) != sign(diff_mf) ~ "opposite directions",
+            sig_pf & sig_mf ~ "both orders",
+            sig_pf ~ "prefs first only",
+            sig_mf ~ "messages first only",
+            .default = "neither")
+}
+
+pair_check_order <- expand_grid(tone = tone_levels, other = tone_levels) |>
+  filter(tone != other) |>
+  mutate(result = map2(tone, other, \(a, b) gap_by_order(preferred_over(a, b), a, b))) |>
+  unnest(result) |>
+  mutate(p_order_holm = p.adjust(p_order, method = "holm"),
+         pattern = order_pattern(diff_pf, p_pf, diff_mf, p_mf))
+
+pair_check_order |>
+  mutate(across(starts_with("diff"), \(x) round(x, 2)),
+         across(starts_with("p_"), \(x) signif(x, 2))) |>
+  print(n = Inf, width = Inf)
+
+# Pairs that change across orders
+pair_check_order |>
+  filter(pattern != "neither" & pattern != "both orders" | p_order < .05) |>
+  select(tone, other, diff_pf, p_pf, diff_mf, p_mf, p_order, p_order_holm, pattern) |>
+  mutate(across(starts_with("diff"), \(x) round(x, 2)),
+         across(starts_with("p_"), \(x) signif(x, 2)))
+```
+
+# How are tones rated when they are tied on preference?
+
+The same check for respondents who gave two tones the same preference score. A tie is
+symmetric (A tied with B is the same group as B tied with A), so the table has one row per
+pair of tones, 10 in all. `diff` is the group's mean rating of `tone` minus `other`, tested
+with a paired t-test; `p_holm` is Holm-adjusted across the 10 pairs. `diff_all` is the
+same difference in the full sample. Straightliners are excluded: they tie every pair, so
+their ties say nothing about any one pair.
+
+```{r}
+#| label: Tied Pairs
+# Respondents who gave `tone` and `other` the same preference score (straightliners excluded)
+tied_with <- function(tone, other) {
+  panel |>
+    filter(.data[[paste0("pref_", tone)]] == .data[[paste0("pref_", other)]],
+           !pref_straightline) |>
+    pull(subid)
+}
+
+tie_check <- combn(tone_levels, 2, simplify = FALSE) |>
+  map(\(pair) tibble(tone = pair[1], other = pair[2])) |>
+  list_rbind() |>
+  mutate(result = map2(tone, other, \(a, b) {
+    d <- rating_wide |> filter(subid %in% tied_with(a, b))
+    gap <- d[[a]] - d[[b]]
+    tibble(n = nrow(d),
+           rating_tone = mean(d[[a]]),
+           rating_other = mean(d[[b]]),
+           diff = mean(gap),
+           p = t.test(gap)$p.value,
+           diff_all = mean(rating_wide[[a]] - rating_wide[[b]]))
+  })) |>
+  unnest(result) |>
+  mutate(p_holm = p.adjust(p, method = "holm"))
+
+tie_check |>
+  mutate(across(c(rating_tone, rating_other, diff, diff_all), \(x) round(x, 2)),
+         across(c(p, p_holm), \(x) signif(x, 2))) |>
+  print(n = Inf, width = Inf)
+```
+
+Box plots of ratings across all tones for each tie. Each figure is one tone (A); its four
+panels are the respondents who gave A the same preference score as each of the other four
+tones, so every tied group appears in two figures.
+
+```{r}
+#| label: Tied Plots
+#| fig-width: 16
+#| fig-height: 5
+walk(tone_levels, \(a) {
+  others <- setdiff(tone_levels, a)
+  groups <- map(others, \(b) tied_with(a, b)) |>
+    set_names(paste(tone_label(a), "tied with", str_to_lower(tone_label(others))))
+  print(plot_ratings_by_groups(groups, rating_by_tone, tier_colors) +
+          labs(title = paste0("Respondents who gave ", str_to_lower(tone_label(a)),
+                              " the same preference score as each other tone")))
+})
+```
+
+## By survey order
+
+The 10 tied pairs, split by survey order. Columns as in the by-order table for preferred
+pairs above.
+
+```{r}
+#| label: Tied Pairs by Order
+tie_check_order <- combn(tone_levels, 2, simplify = FALSE) |>
+  map(\(pair) tibble(tone = pair[1], other = pair[2])) |>
+  list_rbind() |>
+  mutate(result = map2(tone, other, \(a, b) gap_by_order(tied_with(a, b), a, b))) |>
+  unnest(result) |>
+  mutate(p_order_holm = p.adjust(p_order, method = "holm"),
+         pattern = order_pattern(diff_pf, p_pf, diff_mf, p_mf))
+
+tie_check_order |>
+  mutate(across(starts_with("diff"), \(x) round(x, 2)),
+         across(starts_with("p_"), \(x) signif(x, 2))) |>
+  print(n = Inf, width = Inf)
+
+# Pairs that change across orders
+tie_check_order |>
+  filter(pattern != "neither" & pattern != "both orders" | p_order < .05) |>
+  select(tone, other, diff_pf, p_pf, diff_mf, p_mf, p_order, p_order_holm, pattern) |>
+  mutate(across(starts_with("diff"), \(x) round(x, 2)),
+         across(starts_with("p_"), \(x) signif(x, 2)))
+```
+
 # Within-person check: do people rate a tone higher when they prefer it more?
 
 Moved from `followup_analyses.qmd` (Section 5; now in `scripts/archive/`). Feeds Table 10 of the capstone write-up.

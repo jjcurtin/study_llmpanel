@@ -1,0 +1,436 @@
+---
+title: "Fairness of the Finalist Tone Assignment Methods"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Created 2026-11-26 for the capstone write-up (Section 7.9, "Who is worse off", and
+Section 8.1). Not yet rendered on the real data. It fits the model order method in each
+of the 30 training folds for two style settings, so expect several minutes.
+
+The methods, folds and seed match `finalist_methods.qmd`, so every held-out value here
+is the same as there. Shared functions are in `functions_assignment.R`.
+
+## Purpose
+
+Section 9 of `methods_candidates.qmd` tested whether the earlier lead candidates
+(own order with the norms rule and its tie variants) benefit demographic groups
+unequally. The model order method replaced them, and so far its fairness rests on the
+descriptive look in Section 33 of that script. This script gives the finalists the same
+formal tests, plus two the critique asked for: a confidence interval for each gap, and
+an equivalence test, so that "no detectable difference" can be told apart from
+"shown to be small".
+
+For every finalist method and grouping (sex, ethnicity, sexual orientation, education,
+minority status, age thirds, AUDIT zone):
+
+1.  **Unequal benefit.** Does the method's gain over an even split of all five tones
+    differ across groups? Welch one-way test, Benjamini-Hochberg adjusted across the
+    seven groupings within each method and style setting.
+2.  **Size of the gap, with uncertainty.** The gap between the best- and worst-served
+    group, with a 95% respondent bootstrap interval (resampled within each group).
+3.  **Equivalence.** Is the gap shown to be smaller than `equiv_bound` points? For
+    two-level groupings this is two one-sided Welch t-tests (TOST); for groupings with
+    more levels, the gap is called equivalent when the upper end of its 90% bootstrap
+    interval falls below the bound (the same logic as TOST at alpha = .05).
+4.  **Does model order redistribute benefit?** The same tests on each respondent's paired
+    difference between model order and each comparison method (fixed top three, own
+    order drop 2, mean-only). A significant result means the two methods share their
+    benefit differently across the groups.
+5.  **All groupings at once.** A regression of each respondent's model order gain on
+    every grouping together, with the joint F test: is there any demographic pattern in
+    who benefits, after adjusting the groupings for each other?
+
+Levels with fewer than 30 respondents are dropped from the one-way tests, as in
+Section 9 of `methods_candidates.qmd` (so "less than high school" and the smallest age
+or orientation cells never decide a result alone).
+
+**The equivalence bound.** `equiv_bound` is 0.10 points: half the model order method's
+mean gain over an even split on informal messages (about 0.20), and a quarter of the
+spread between the best and worst tone means. A gap below it would leave every group
+with most of the method's benefit. Change it in Setup to see how the conclusions move.
+
+## Setup
+
+```{r}
+#| label: Setup
+# Load packages and this study's functions, then read the cleaned panel in long format
+# (one row per message rating). The seed makes the folds and bootstrap repeatable, and
+# matches finalist_methods.qmd so the held-out values are the same.
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+source(here::here("scripts", "functions_assignment.R"))
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+panel_long <- format_eda(raw_panel, long = TRUE)
+
+# Cross-validation and bootstrap settings, as in finalist_methods.qmd
+cv_repeats <- 6
+cv_folds <- 5
+n_boot <- 2000
+
+# Equivalence bound for group gaps (points of rating); see Purpose
+equiv_bound <- 0.10
+
+# Smallest group size kept in the group tests
+min_group <- 30
+
+set.seed(102030)
+```
+
+```{r}
+#| label: Data
+# Stated preferences (`P`, respondent x tone) and, for each style setting, the
+# respondent x tone matrix of mean ratings (`M`) and the message-level data the model
+# order method fits on. These are the same objects as in finalist_methods.qmd.
+prefs <- prep_preferences(panel_long)
+ids <- prefs$ids
+n <- prefs$n
+P <- prefs$P
+
+style_data <- list(
+  "Pooled styles" = prep_style("both"),
+  "Informal only" = prep_style("informal"))
+
+model_data <- list(
+  "Pooled styles" = prep_model_data("both"),
+  "Informal only" = prep_model_data("informal"))
+```
+
+```{r}
+#| label: Groups
+# One row per respondent, in the order of `ids`: each grouping as a character column.
+# Age is cut into thirds; AUDIT into the three zones used in the report.
+groups <- panel_long |>
+  distinct(subid, dem_sex, dem_ethnicity, dem_orientation, dem_education,
+           dem_minority, dem_age) |>
+  left_join(raw_panel |> select(subid, audit_score), by = "subid") |>
+  arrange(subid) |>
+  mutate(age_group = as.character(cut(dem_age, quantile(dem_age, c(0, 1 / 3, 2 / 3, 1),
+                                                        na.rm = TRUE),
+                                      include.lowest = TRUE)),
+         audit_group = as.character(cut(audit_score, c(-Inf, 15, 19, Inf),
+                                        labels = c("8-15", "16-19", "20+")))) |>
+  select(-dem_age, -audit_score) |>
+  mutate(across(-subid, as.character))
+stopifnot(identical(groups$subid, ids))
+group_vars <- setdiff(names(groups), "subid")
+
+# Group sizes, and which levels the tests keep
+groups |>
+  pivot_longer(all_of(group_vars), names_to = "grouping", values_to = "level") |>
+  count(grouping, level) |>
+  mutate(kept = n >= min_group) |>
+  print(n = Inf)
+```
+
+# Held-Out Values
+
+The finalists from `finalist_methods.qmd`, without the best case (not a usable method).
+
+```{r}
+#| label: Methods and Evaluation
+make_methods <- function(md) {
+  list(
+    "Even split (five tones)"     = fixed(rep(1 / 5, 5)),
+    "Fixed top 3 (50/30/20)"      = fixed(c(.50, .30, .20)),
+    "Own order drop 2 (tiebreak)" = own_top_three(c(.50, .30, .20), ties = "sample"),
+    "Model order"                 = model_order(c(.50, .30, .20), md),
+    "Mean-only"                   = fixed(1))
+}
+baseline <- "Even split (five tones)"
+methods_by_style <- map(model_data, make_methods)
+scored <- setdiff(names(methods_by_style[[1]]), baseline)
+
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+evaluated <- imap(style_data, \(s, style_nm) {
+  evaluate_methods(methods_by_style[[style_nm]], s$M, folds, cv_repeats)
+})
+
+# Held-out means, as a check against finalist_methods.qmd
+map(evaluated, \(e) as_tibble(t(colMeans(e$values)))) |>
+  list_rbind(names_to = "styles") |>
+  pivot_longer(-styles, names_to = "method", values_to = "held_out_mean") |>
+  pivot_wider(names_from = styles, values_from = held_out_mean) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+The outcomes tested: each method's gain over the even split, and model order's paired
+difference from each comparison method.
+
+```{r}
+#| label: Outcomes
+outcomes <- imap(evaluated, \(e, style_nm) {
+  v <- e$values
+  gains <- map(set_names(scored), \(nm) v[, nm] - v[, baseline])
+  names(gains) <- paste("Gain:", names(gains))
+  diffs <- list(
+    "Model order minus fixed top 3"    = v[, "Model order"] - v[, "Fixed top 3 (50/30/20)"],
+    "Model order minus own order drop 2" = v[, "Model order"] - v[, "Own order drop 2 (tiebreak)"],
+    "Model order minus mean-only"      = v[, "Model order"] - v[, "Mean-only"])
+  c(gains, diffs)
+})
+```
+
+# Tests
+
+## Helpers
+
+```{r}
+#| label: Helpers
+# Keep levels of a grouping with at least `min_group` respondents
+kept_levels <- function(g) {
+  keep <- !is.na(g) & g %in% names(which(table(g) >= min_group))
+  list(keep = keep, g = factor(g[keep]))
+}
+
+# Gap between the best- and worst-served levels, its bootstrap intervals (95% and 90%,
+# resampling respondents within each level), the Welch one-way test, and the
+# equivalence test against `equiv_bound`.
+gap_tests <- function(y, g_raw, n_boot, bound) {
+  k <- kept_levels(g_raw)
+  y <- y[k$keep]; g <- k$g
+  if (nlevels(g) < 2) return(NULL)
+  means <- tapply(y, g, mean)
+  gap <- max(means) - min(means)
+
+  idx_by_level <- split(seq_along(y), g)
+  boot_gap <- replicate(n_boot, {
+    m <- vapply(idx_by_level, \(ix) mean(y[sample(ix, replace = TRUE)]), numeric(1))
+    max(m) - min(m)
+  })
+
+  if (nlevels(g) == 2) {
+    # TOST on the difference between the two levels (Welch), both one-sided at .05
+    a <- y[g == levels(g)[1]]; b <- y[g == levels(g)[2]]
+    p_lower <- t.test(a, b, mu = -bound, alternative = "greater")$p.value
+    p_upper <- t.test(a, b, mu = bound, alternative = "less")$p.value
+    p_equiv <- max(p_lower, p_upper)
+    equivalent <- p_equiv < .05
+  } else {
+    # More than two levels: the gap is equivalent when the upper end of its 90%
+    # bootstrap interval is below the bound
+    p_equiv <- NA_real_
+    equivalent <- quantile(boot_gap, .95) < bound
+  }
+
+  tibble(levels = nlevels(g),
+         best = names(which.max(means)), worst = names(which.min(means)),
+         gap = gap,
+         ci95_low = quantile(boot_gap, .025), ci95_high = quantile(boot_gap, .975),
+         ci90_high = quantile(boot_gap, .95),
+         p_unequal = oneway.test(y ~ g)$p.value,
+         p_equiv = p_equiv,
+         equivalent = equivalent)
+}
+```
+
+## Results
+
+```{r}
+#| label: Run Tests
+# Its own seed, so the bootstrap does not depend on anything above
+tests <- withr::with_seed(102030, imap(outcomes, \(outs, style_nm) {
+  imap(outs, \(y, out_nm) {
+    map(set_names(group_vars), \(v) gap_tests(y, groups[[v]], n_boot, equiv_bound)) |>
+      list_rbind(names_to = "grouping") |>
+      mutate(outcome = out_nm,
+             p_unequal_bh = p.adjust(p_unequal, "BH"))
+  }) |>
+    list_rbind() |>
+    mutate(styles = style_nm, .before = 1)
+}) |> list_rbind())
+
+tests |>
+  select(styles, outcome, grouping, levels, best, worst, gap, ci95_low, ci95_high,
+         p_unequal, p_unequal_bh, p_equiv, equivalent) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  arrange(styles, outcome, grouping) |>
+  print(n = Inf, width = Inf)
+```
+
+### Gaps side by side
+
+The gap for each method's gain, with its 95% interval. `*` marks unadjusted p < .05
+for unequal benefit, `=` marks a gap shown to be below `equiv_bound`.
+
+```{r}
+#| label: Gap Table
+tests |>
+  filter(str_starts(outcome, "Gain")) |>
+  mutate(method = str_remove(outcome, "^Gain: "),
+         cell = paste0(sprintf("%.2f [%.2f, %.2f]", gap, ci95_low, ci95_high),
+                       if_else(p_unequal < .05, "*", ""),
+                       if_else(equivalent, "=", ""))) |>
+  select(styles, grouping, method, cell) |>
+  pivot_wider(names_from = method, values_from = cell) |>
+  arrange(styles, grouping) |>
+  print(n = Inf, width = Inf)
+```
+
+### Summary for model order
+
+```{r}
+#| label: Model Order Summary
+tests |>
+  filter(outcome == "Gain: Model order") |>
+  summarise(groupings = n(),
+            any_unequal_unadjusted = sum(p_unequal < .05),
+            any_unequal_bh = sum(p_unequal_bh < .05),
+            min_p = min(p_unequal),
+            shown_equivalent = sum(equivalent),
+            largest_gap = max(gap),
+            largest_gap_grouping = grouping[which.max(gap)],
+            .by = styles) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Groupings where model order's gain is NOT shown to be within the bound
+tests |>
+  filter(outcome == "Gain: Model order", !equivalent) |>
+  select(styles, grouping, best, worst, gap, ci95_low, ci95_high, ci90_high, p_unequal) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# Does model order redistribute benefit relative to each comparison method?
+tests |>
+  filter(str_starts(outcome, "Model order minus"), p_unequal < .10) |>
+  select(styles, outcome, grouping, best, worst, gap, p_unequal, p_unequal_bh) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+## Group means
+
+Mean gain over the even split for every method and level, for reading the tests
+above. Levels under `min_group` are shown but were not tested.
+
+```{r}
+#| label: Group Means
+imap(evaluated, \(e, style_nm) {
+  gains <- as_tibble(e$values[, scored] - e$values[, baseline])
+  bind_cols(groups, gains) |>
+    pivot_longer(all_of(group_vars), names_to = "grouping", values_to = "level") |>
+    drop_na(level) |>
+    summarise(n = n(), across(all_of(scored), mean), .by = c(grouping, level)) |>
+    mutate(styles = style_nm, .before = 1)
+}) |>
+  list_rbind() |>
+  arrange(styles, grouping, desc(n)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+```{r}
+#| label: Group Means Plot
+#| fig-width: 11
+#| fig-height: 9
+# Model order's mean gain by level, with 95% intervals, against the method's overall
+# mean gain (dashed). Informal messages, the deployed setting.
+e <- evaluated[["Informal only"]]
+mo_gain <- e$values[, "Model order"] - e$values[, baseline]
+bind_cols(groups, gain = mo_gain) |>
+  pivot_longer(all_of(group_vars), names_to = "grouping", values_to = "level") |>
+  drop_na(level) |>
+  summarise(n = n(), mean = mean(gain), se = sd(gain) / sqrt(n()), .by = c(grouping, level)) |>
+  mutate(label = paste0(level, " (", n, ")")) |>
+  ggplot(aes(x = mean, y = label)) +
+  geom_vline(xintercept = mean(mo_gain), linetype = "dashed") +
+  geom_pointrange(aes(xmin = mean - 1.96 * se, xmax = mean + 1.96 * se,
+                      colour = n >= min_group)) +
+  facet_wrap(~grouping, scales = "free_y", ncol = 2) +
+  scale_colour_manual(values = c(`TRUE` = "black", `FALSE` = "grey60"),
+                      labels = c(`TRUE` = "tested", `FALSE` = paste("under", min_group)),
+                      name = NULL) +
+  labs(x = "Mean held-out gain over an even split (informal messages)", y = NULL,
+       title = "Model order: who benefits")
+```
+
+# All Groupings at Once
+
+The one-way tests take each grouping alone, and the groupings overlap (minority status
+and ethnicity, for example). Here each respondent's model order gain is regressed on
+every grouping together. The joint F test asks whether any demographic or AUDIT pattern
+in who benefits survives adjustment. Levels under `min_group` are merged into "other"
+for this model so every coefficient rests on at least `min_group` respondents; the 8
+respondents below high school join high school or GED instead, since they are the only
+small education level.
+
+2026-11-26: the first render left those 8 as their own category, which likely drove a
+significant joint test of model order minus fixed top three (informal, p = .009).
+
+```{r}
+#| label: Joint Model
+merge_small <- function(x) {
+  small <- names(which(table(x) < min_group))
+  if_else(x %in% small, "other", x)
+}
+# Education has one small level (8 respondents below high school). Merging it into
+# "other" would leave it as its own 8-person category, so it joins high school or GED,
+# the nearest level, before any remaining small levels are merged.
+joint_data <- groups |>
+  mutate(dem_education = if_else(dem_education == "less_than_high_school_or_ged_degree",
+                                 "high_school_or_ged", dem_education),
+         across(all_of(group_vars), merge_small),
+         across(all_of(group_vars), factor))
+
+joint <- imap(outcomes, \(outs, style_nm) {
+  map(c("Gain: Model order", "Gain: Fixed top 3 (50/30/20)", "Gain: Mean-only",
+        "Model order minus fixed top 3"), \(out_nm) {
+    d <- bind_cols(joint_data, y = outs[[out_nm]]) |> drop_na()
+    full <- lm(reformulate(group_vars, "y"), data = d)
+    null <- lm(y ~ 1, data = d)
+    a <- anova(null, full)
+    tibble(styles = style_nm, outcome = out_nm, n = nrow(d),
+           df = a$Df[2], F = a$F[2], p = a$`Pr(>F)`[2],
+           r_squared = summary(full)$r.squared)
+  }) |> list_rbind()
+}) |> list_rbind()
+
+joint |>
+  mutate(across(c(F, p, r_squared), \(x) round(x, 3)))
+
+# Coefficients for model order's gain, informal messages
+d_inf <- bind_cols(joint_data, y = outcomes[["Informal only"]][["Gain: Model order"]]) |>
+  drop_na()
+broom::tidy(lm(reformulate(group_vars, "y"), data = d_inf), conf.int = TRUE) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+# Reading the Results
+
+-   **The claim the report can make** depends on the equivalence column, not only on the
+    p-values. A grouping with no significant gap but an interval reaching past the bound
+    supports "no detectable difference", not "shared evenly".
+-   **Mean-only is the positive control.** Section 9 of `methods_candidates.qmd` found
+    a single tone benefited groups unequally (by sex on informal messages, by ethnicity
+    pooled). If those gaps reappear here, the tests have the power to find a gap of that
+    size.
+-   **Redistribution rows.** A significant "model order minus fixed top 3" row means the
+    model shares its benefit across groups differently from a rotation that ignores
+    preferences. Read its direction from the group means.
+-   **Multiplicity.** Seven groupings, four methods, three paired differences and two
+    style settings make many tests. The BH column adjusts within each method and style
+    setting only; treat isolated unadjusted p-values near .05 with caution.
+
+# Summary for the Report
+
+Fill in after rendering:
+
+-   Model order, informal: unequal benefit in ___ of 7 groupings (BH); gaps shown
+    within ±0.10 for ___ of 7; largest gap ___ (___, 95% CI ___).
+-   Joint F test, model order gain (informal): F(___) = ___, p = ___.
+-   Mean-only (positive control): unequal by ___.
+-   Model order vs. fixed top 3: redistribution by ___ (p = ___), or none.

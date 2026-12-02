@@ -302,6 +302,66 @@ plot_extreme(norms_top, "pref_bottom",
              "firebrick")
 ```
 
+## Preference Orderings (Acknowledging Excluded)
+
+Every possible ordering of the four remaining tones by stated preference, ties included
+(`=` joins tied tones; within a tie, tones are listed alphabetically), with how many
+respondents gave each one. Four tones have 75 possible orderings: 24 with no ties, 36 with
+one tied pair, 6 with two tied pairs, 8 with three tones tied, and 1 with all four tied
+(straightliners on these four tones). Sorted from most to least common; orderings nobody
+gave are listed at the end with n = 0.
+
+```{r}
+#| label: Preference Orderings
+ordering_tones <- c("legitimizing", "norms", "self_efficacy", "value_affirmation")
+ordering_label <- \(x) str_to_sentence(str_replace(x, "_", " "))
+
+# Ordering string for one set of scores: tones grouped by score, highest group first
+ordering_of <- function(scores) {
+  split(ordering_label(names(scores)), -scores) |>
+    map_chr(\(g) paste(sort(g), collapse = " = ")) |>
+    paste(collapse = " > ")
+}
+
+# All 75 possible orderings: every assignment of ranks 1..k (k = number of distinct
+# levels) to the four tones that uses each rank at least once
+all_orderings <- expand_grid(!!!set_names(rep(list(1:4), 4), ordering_tones)) |>
+  filter(pmap_lgl(pick(everything()), \(...) {
+    r <- c(...)
+    setequal(r, seq_len(max(r)))
+  })) |>
+  mutate(ordering = pmap_chr(pick(everything()), \(...) ordering_of(-c(...)))) |>
+  distinct(ordering)
+stopifnot(nrow(all_orderings) == 75)
+
+observed <- panel |>
+  select(subid, all_of(paste0("pref_", ordering_tones))) |>
+  rename_with(\(x) str_remove(x, "^pref_"), -subid) |>
+  drop_na() |>
+  mutate(ordering = pmap_chr(pick(all_of(ordering_tones)), \(...) ordering_of(c(...))))
+
+preference_orderings <- all_orderings |>
+  left_join(count(observed, ordering), by = "ordering") |>
+  mutate(n = replace_na(n, 0L),
+         n_ties = map_int(ordering, \(o) 4L - (str_count(o, " > ") + 1L))) |>
+  arrange(desc(n), n_ties, ordering) |>
+  mutate(rank = row_number(),
+         pct = n / sum(n),
+         cum_pct = cumsum(pct)) |>
+  select(rank, ordering, n, pct, cum_pct)
+
+preference_orderings |>
+  mutate(across(c(pct, cum_pct), \(x) scales::percent(x, accuracy = 0.1))) |>
+  print(n = Inf, width = Inf)
+
+# How many of the 75 orderings anyone gave, and how concentrated they are
+preference_orderings |>
+  summarise(orderings_observed = sum(n > 0),
+            orderings_with_5_plus = sum(n >= 5),
+            respondents = sum(n),
+            top_10_share = sum(pct[rank <= 10]))
+```
+
 # Message Ratings
 
 ## Ratings by Tone
