@@ -1,0 +1,254 @@
+---
+title: "models: xgboost2 (v15) vs xgboost (v14) and glmnet (v12)"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+params:
+  version: "v15"
+  xgboost_version: "v14"
+  glmnet_version: "v12"
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+Batch v15 (`_chtc/training_controls_panel_xgboost.R`) re-tunes xgboost after v14
+(`ana_model_v14.qmd`). In v14, early stopping never fired. The lab fit code holds out a
+random 20% of rows (`validation = 0.2`) to decide when to stop, and that split is not
+grouped by `subid`. The held-out rows share participants with the training rows, so the
+validation error kept falling. Every v14 model ran to the 5,000-tree cap, the cap did
+the regularizing, and the lowest learning rate won.
+
+v15 uses the lab's `xgboost2` option instead: learn_rate fixed at 0.03, no early
+stopping, and the number of trees tuned directly by the grouped inner CV. The grid is
+trees (`hp1`) 100 to 1,200, tree_depth (`hp2`) 2 to 5 and mtry (`hp3`) 2 to 10
+predictors, with `hp4` (scale_pos_weight) set to 1, which has no effect in regression.
+That is 140 configurations per feature set. Features, data, seed (102030) and nested CV
+(2 x 5 inner, 6 x 5 outer, grouped by `subid`) are the same as v12 and v14.
+
+As in `ana_model_v12.qmd` and `ana_model_v14.qmd`, every score is an inner-fold
+validation score averaged over all 300 inner folds (30 outer splits x 10 inner folds).
+The outer test folds are not scored in these batches. This script does not fit a final
+model.
+
+# Set up environment
+```{r}
+library(tidyverse)
+
+theme_set(theme_classic())
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+
+path_batch <- function(version) format_path(str_c("llmpanel/chtc/train_", version))
+
+read_batch <- function(version) {
+  read_csv(here::here(path_batch(version), "output",
+                      str_c("batch_results_", version, ".csv")),
+           show_col_types = FALSE) |>
+    arrange(config_num, outer_split_num, inner_split_num)
+}
+# Mean validation scores per configuration
+by_config <- function(folds) {
+  folds |>
+    summarise(rsq = mean(rsq), mae = mean(mae), rmse = mean(rmse), n = n(),
+              .by = c(feature_set, hp1, hp2, hp3))
+}
+```
+
+# Batch check
+
+Expect 280 configurations x 30 outer x 10 inner = 84,000 rows, each configuration with
+300 rows, and no missing scores.
+```{r}
+#| label: batch-check
+folds <- read_batch(params$version) |>
+  glimpse()
+
+c(rows = nrow(folds), configs = n_distinct(folds$config_num),
+  na_rsq = sum(is.na(folds$rsq)), na_mae = sum(is.na(folds$mae)))
+folds |>
+  count(feature_set, hp1, hp2, hp3) |>
+  count(n, name = "configs_with_n_rows")
+map(c("feature_set", "hp1", "hp2", "hp3", "hp4", "outer_split_num", "inner_split_num"),
+    \(v) table(folds[[v]])) |>
+  set_names(c("feature_set", "hp1", "hp2", "hp3", "hp4", "outer_split_num",
+              "inner_split_num"))
+```
+
+# Best config
+```{r}
+#| label: best-config
+configs <- by_config(folds)
+
+configs |>
+  arrange(desc(rsq)) |>
+  print(n = 20)
+
+# Best by MAE, for comparison
+configs |>
+  arrange(mae) |>
+  print(n = 5)
+
+best <- configs |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "xgboost2")
+best
+```
+
+## Does the grid bracket the optimum?
+
+The best R² at each value of each hyperparameter (and feature set), across the other
+settings. A best value at the end of a grid means the optimum may lie beyond it.
+```{r}
+#| label: grid-edges
+map(c("hp1", "hp2", "hp3", "feature_set"), \(h) {
+  configs |>
+    summarise(best_rsq = max(rsq), best_mae = min(mae), .by = all_of(h)) |>
+    arrange(.data[[h]])
+}) |>
+  set_names(c("trees (hp1)", "tree_depth (hp2)", "mtry (hp3)", "feature_set"))
+```
+
+R² by number of trees at the best depth, mtry and feature set, and the best R² for each
+depth and mtry pair (across trees and feature sets).
+```{r}
+#| label: trees-curve
+configs |>
+  semi_join(best, by = c("feature_set", "hp2", "hp3")) |>
+  arrange(hp1) |>
+  select(feature_set, trees = hp1, tree_depth = hp2, mtry = hp3, rsq, mae)
+
+configs |>
+  summarise(rsq = max(rsq), .by = c(hp2, hp3)) |>
+  arrange(hp3) |>
+  pivot_wider(names_from = hp3, names_prefix = "mtry_", values_from = rsq) |>
+  arrange(hp2) |>
+  rename(tree_depth = hp2)
+
+configs |>
+  ggplot(aes(x = hp1, y = rsq, color = factor(hp3))) +
+  geom_line() +
+  geom_point(size = 0.8) +
+  facet_grid(feature_set ~ hp2, labeller = labeller(hp2 = \(x) str_c("depth ", x))) +
+  scale_x_log10() +
+  labs(x = "Trees (log scale)", y = "Mean validation R²", color = "mtry")
+```
+
+## Selection stability
+
+The configuration that would be chosen within each outer split, from that split's 10
+inner folds.
+```{r}
+#| label: selection-stability
+folds |>
+  summarise(rsq = mean(rsq), .by = c(outer_split_num, feature_set, hp1, hp2, hp3)) |>
+  slice_max(rsq, n = 1, by = outer_split_num, with_ties = FALSE) |>
+  count(feature_set, hp1, hp2, hp3, sort = TRUE)
+
+# How flat is the top of the surface?
+configs |>
+  summarise(n_configs = n(),
+            n_within_0.001 = sum(rsq >= max(rsq) - 0.001),
+            n_within_0.005 = sum(rsq >= max(rsq) - 0.005))
+```
+
+# Comparison with v14 xgboost and the v12 glmnet
+
+The best v14 configuration is its top mean R², and the best v12 configuration is chosen
+as in `ana_model_v12.qmd` (best mean R² with `hp1 <= .1`). All three batches use seed
+102030, grouped nested CV and the same panel, so they share validation folds and can be
+paired fold by fold. The folds overlap in training data and share participants, so the
+spread is descriptive and not a formal test. The v12 grid has about 4,400 configurations
+against 280 here, so picking its best capitalizes more on chance; this favors glmnet
+slightly.
+```{r}
+#| label: compare
+folds_v14 <- read_batch(params$xgboost_version)
+folds_v12 <- read_batch(params$glmnet_version)
+
+best_v14 <- by_config(folds_v14) |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "xgboost")
+best_v12 <- by_config(folds_v12) |>
+  filter(hp1 <= .1) |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "glmnet")
+
+bind_rows(set_names(list(best, best_v14, best_v12),
+                    c(params$version, params$xgboost_version, params$glmnet_version)),
+          .id = "version") |>
+  select(version, algorithm, feature_set, hp1, hp2, hp3, rsq, mae, rmse, n)
+
+best_folds <- function(f, b) {
+  f |>
+    semi_join(b, by = c("feature_set", "hp1", "hp2")) |>
+    filter(if (is.na(b$hp3)) TRUE else hp3 == b$hp3) |>
+    select(outer_split_num, inner_split_num, rsq, mae)
+}
+
+# diff_rsq > 0 and diff_mae < 0 favor v15
+compare_paired <- function(folds_other, best_other) {
+  paired <- inner_join(best_folds(folds, best), best_folds(folds_other, best_other),
+                       by = c("outer_split_num", "inner_split_num"),
+                       suffix = c("_v15", "_other")) |>
+    mutate(diff_rsq = rsq_v15 - rsq_other, diff_mae = mae_v15 - mae_other)
+  stopifnot(nrow(paired) == 300)
+
+  fold_level <- paired |>
+    summarise(n = n(),
+              sd_diff_rsq = sd(diff_rsq),
+              prop_v15_better_rsq = mean(diff_rsq > 0),
+              prop_v15_better_mae = mean(diff_mae < 0),
+              mean_diff_rsq = mean(diff_rsq),
+              mean_diff_mae = mean(diff_mae))
+  # The same at the outer-split level (10 inner folds averaged within each outer split)
+  outer_level <- paired |>
+    summarise(diff_rsq = mean(diff_rsq), diff_mae = mean(diff_mae),
+              .by = outer_split_num) |>
+    summarise(n = n(),
+              sd_diff_rsq = sd(diff_rsq),
+              prop_v15_better_rsq = mean(diff_rsq > 0),
+              prop_v15_better_mae = mean(diff_mae < 0),
+              mean_diff_rsq = mean(diff_rsq),
+              mean_diff_mae = mean(diff_mae))
+  bind_rows(inner_folds = fold_level, outer_splits = outer_level, .id = "level")
+}
+
+bind_rows(
+  vs_v14_xgboost = compare_paired(folds_v14, best_v14),
+  vs_v12_glmnet = compare_paired(folds_v12, best_v12),
+  .id = "comparison")
+```
+
+# Results
+
+Recorded 2026-12-08, from the batch pulled down on 2026-12-08.
+
+-   **The batch is complete**: 84,000 rows, 300 per configuration, no missing scores.
+    All 168 jobs exited with code 0; a few were evicted and finished on restart.
+-   **Best xgboost2**: edu_collapsed, 300 trees, tree_depth 3, mtry 3: R² 0.167, MAE
+    0.988.
+-   **It beats v14** (R² 0.163, MAE 0.994) by 0.004 in R² and 0.006 in MAE, with higher
+    R² on 29 of the 30 outer splits and lower MAE on all 30. Tuning the number of trees through the grouped CV
+    works where the ungrouped early stopping did not.
+-   **It still loses to the v12 glmnet** (R² 0.182, MAE 0.977) by 0.015 in R² and 0.011
+    in MAE. xgboost2 is better on about 21% of the 300 paired folds by R² (17% by MAE),
+    and on none of the 30 outer splits. The gap is smaller than v14's 0.019.
+-   **The grid brackets the optimum.** R² peaks at 300 to 400 trees and falls on both
+    sides (at the best depth and mtry, 0.161 at 100 trees and 0.159 at 1,200). Depths 2
+    to 5 are tied. mtry 2 and 3 are best and R² drops at 10 (0.163); most of the gain
+    over v14 comes from going below v14's smallest mtry of 10. The two education
+    codings are tied.
+-   **The surface is flat at the top**: 16 of the 280 configurations are within 0.001 of
+    the best R² and 118 are within 0.005, so the 30 outer splits pick 23 different
+    configurations. This reflects
+    near-ties, not instability in performance.
+-   **Interpretation**: with working regularization, xgboost still prefers very simple
+    trees (each split considers 2 or 3 of about 69 predictors) and still does not reach
+    the linear model. Further xgboost tuning is unlikely to close a 0.015 gap. This
+    matches the mixed-model work (no gain from non-linear preference slopes or
+    demographic interactions). The v12 glmnet remains the ML benchmark.

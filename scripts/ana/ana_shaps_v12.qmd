@@ -1,0 +1,322 @@
+---
+title: "Feature importance (SHAP) for the best v12 glmnet"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+params:
+  version: "v12"
+  n_boot: 200
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+The preregistration names SHAP values for feature importance. This script computes them
+for the best-performing prediction model, the v12 glmnet (demographics and preferences,
+both with their tone and style interactions), selected as in `ana_model_v12.qmd`. It
+follows `ana_shaps.qmd`, which did the same for an earlier xgboost with preferences
+only.
+
+For a linear model the SHAP value of feature *j* for row *i* is exact and needs no
+sampling: β_j × (x_ij − mean of x_j). The values for a row sum to its prediction minus
+the mean prediction, which is checked below. glmnet returns β on the scale of the baked
+features, so no rescaling is needed.
+
+Two summaries:
+
+1.  **Global importance** (what the preregistration asks for): mean |SHAP| over all
+    ratings, with each variable's interaction terms credited to the person-level
+    variable (for example, `pref_norms` includes `pref_norms × tone_*`). SHAP values are
+    summed within a variable before taking the absolute value. `ana_shaps.qmd` instead
+    averaged |SHAP| feature by feature; that version is also shown.
+2.  **Importance for choosing tones**: for each person, their predicted informal rating
+    of each of the five tones, with each variable's contribution centered across the
+    five tones. This removes everything that raises or lowers all five tones together
+    (the person's general rating level), and keeps only what changes which tone ranks
+    first. It is the summary that matters for assignment.
+
+Uncertainty: `r params$n_boot` bootstrap resamples of respondents, refitting the glmnet
+at the selected mixture and penalty (not re-tuned).
+
+# Set up environment
+```{r}
+library(tidyverse)
+library(tidymodels)
+
+theme_set(theme_classic())
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+
+path_chtc <- format_path(str_c("llmpanel/chtc/train_", params$version))
+```
+
+# Best config
+
+As in `ana_model_v12.qmd`: best mean R² over the 300 inner folds with `hp1 <= .1`.
+```{r}
+#| label: best-config
+folds <- read_csv(here::here(path_chtc, "output",
+                             str_c("batch_results_", params$version, ".csv")),
+                  show_col_types = FALSE)
+
+best <- folds |>
+  summarise(rsq = mean(rsq), mae = mean(mae), n = n(),
+            .by = c(feature_set, hp1, hp2, hp3)) |>
+  filter(hp1 <= .1) |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "glmnet")
+best
+```
+
+# Fit to the full sample
+
+The batch's own copy of the training controls and data, so the recipe is the one v12
+used.
+```{r}
+#| label: fit
+source(here::here(path_chtc, "input", "training_controls.R"))
+d <- read_csv(here::here(path_chtc, "input", "data_trn.csv"), show_col_types = FALSE) |>
+  format_data()
+
+c(respondents = n_distinct(d$subid), ratings = nrow(d))
+
+rec_prep <- build_recipe(d = d, config = best) |>
+  prep(training = d)
+feat <- rec_prep |>
+  bake(new_data = NULL)
+stopifnot(nrow(feat) == nrow(d))
+subid <- d$subid
+
+X <- feat |> select(-y) |> as.matrix()
+y <- feat$y
+ncol(X)
+
+fit_glmnet <- function(X, y) {
+  f <- glmnet::glmnet(X, y, alpha = best$hp1)
+  b <- as.numeric(coef(f, s = best$hp2, exact = FALSE))
+  list(intercept = b[1], beta = set_names(b[-1], colnames(X)))
+}
+g <- fit_glmnet(X, y)
+
+c(nonzero = sum(g$beta != 0), of = length(g$beta))
+
+# In-sample fit, for orientation only (the held-out score is in ana_model_v12.qmd)
+pred <- g$intercept + drop(X %*% g$beta)
+c(rsq_in_sample = cor(pred, y)^2)
+```
+
+# SHAP values
+
+```{r}
+#| label: shap
+linear_shap <- function(X, beta, centers = colMeans(X)) {
+  sweep(sweep(X, 2, centers), 2, beta, `*`)
+}
+phi <- linear_shap(X, g$beta)
+
+# Additivity: SHAP values sum to the prediction minus the mean prediction
+stopifnot(max(abs(rowSums(phi) - (pred - mean(pred)))) < 1e-8)
+```
+
+Each baked feature is mapped to a person-level variable and a part: the main effect, the
+interaction with tone, or the interaction with style. Tone and style main effects are
+message features and get their own groups.
+```{r}
+#| label: groups
+feature_map <- tibble(feature = colnames(X)) |>
+  mutate(
+    parts = str_split(feature, "_x_"),
+    person_var = map_chr(parts, \(p) {
+      pv <- p[str_detect(p, "^(dem|pref)_")]
+      if (length(pv) == 0) NA_character_ else pv[1]
+    }),
+    other = map_chr(parts, \(p) {
+      ov <- p[!str_detect(p, "^(dem|pref)_")]
+      if (length(ov) == 0) NA_character_ else ov[1]
+    }),
+    part = case_when(
+      is.na(person_var) & str_detect(feature, "^tone_") ~ "main",
+      is.na(person_var) & str_detect(feature, "^style_") ~ "main",
+      is.na(other) ~ "main",
+      str_detect(other, "^tone_") ~ "x tone",
+      str_detect(other, "^style_") ~ "x style",
+      TRUE ~ "other"),
+    variable = case_when(
+      !is.na(person_var) ~ person_var,
+      str_detect(feature, "^tone_") ~ "message_tone",
+      str_detect(feature, "^style_") ~ "message_style",
+      TRUE ~ feature),
+    # education dummies (edu_collapsed) back to one variable
+    variable = str_replace(variable, "^dem_education.*", "dem_education"),
+    kind = case_when(
+      str_detect(variable, "^pref_") ~ "preference",
+      str_detect(variable, "^dem_") ~ "demographic",
+      TRUE ~ "message")) |>
+  select(-parts, -person_var, -other)
+
+feature_map |> count(kind, part)
+stopifnot(!any(feature_map$part == "other"))
+
+# Sum SHAP within a grouping, then mean absolute value
+group_importance <- function(phi, by) {
+  idx <- split(seq_len(ncol(phi)), by)
+  map_dbl(idx, \(j) mean(abs(rowSums(phi[, j, drop = FALSE]))))
+}
+```
+
+## Global importance
+
+```{r}
+#| label: global
+global <- tibble(variable = names(group_importance(phi, feature_map$variable)),
+                 mean_abs_shap = group_importance(phi, feature_map$variable)) |>
+  left_join(distinct(feature_map, variable, kind), by = "variable") |>
+  arrange(desc(mean_abs_shap))
+global |> mutate(mean_abs_shap = round(mean_abs_shap, 4)) |> print(n = Inf)
+
+# The same split into main effect, x tone and x style
+by_part <- group_importance(phi, paste(feature_map$variable, feature_map$part, sep = " | "))
+tibble(key = names(by_part), mean_abs_shap = by_part) |>
+  separate(key, c("variable", "part"), sep = " \\| ") |>
+  pivot_wider(names_from = part, values_from = mean_abs_shap, values_fill = 0) |>
+  arrange(desc(main + `x tone` + `x style`)) |>
+  mutate(across(where(is.double), \(x) round(x, 4))) |>
+  print(n = Inf)
+
+# By kind of variable
+tibble(kind = names(group_importance(phi, feature_map$kind)),
+       mean_abs_shap = group_importance(phi, feature_map$kind))
+
+# ana_shaps.qmd's version: mean |SHAP| over every feature in the group
+as_tibble(phi) |>
+  pivot_longer(everything(), names_to = "feature") |>
+  left_join(feature_map, by = "feature") |>
+  summarise(mean_abs_shap_featurewise = mean(abs(value)), .by = variable) |>
+  arrange(desc(mean_abs_shap_featurewise)) |>
+  print(n = Inf)
+```
+
+## Importance for choosing tones
+
+One row per respondent and tone, informal style, built from each respondent's own
+person-level features; interaction columns are recomputed as products.
+```{r}
+#| label: tone-choice
+tone_cols <- str_subset(colnames(X), "^tone_")
+style_col <- str_subset(colnames(X), "^style_")
+stopifnot(length(style_col) == 1)
+
+person_rows <- X[!duplicated(subid), , drop = FALSE]
+person_ids <- subid[!duplicated(subid)]
+
+counterfactual <- function(base) {
+  map(tone_cols, \(tc) {
+    Z <- base
+    Z[, tone_cols] <- 0
+    Z[, tc] <- 1
+    Z[, style_col] <- 1     # informal
+    for (f in str_subset(colnames(Z), "_x_")) {
+      p <- str_split_1(f, "_x_")
+      Z[, f] <- Z[, p[1]] * Z[, p[2]]
+    }
+    Z
+  })
+}
+
+# Contributions centered across the five tones within each person
+tone_choice_importance <- function(cf, beta, centers, by) {
+  per_tone <- map(cf, \(Z) linear_shap(Z, beta, centers))
+  mean_over_tones <- reduce(per_tone, `+`) / length(per_tone)
+  centered <- map(per_tone, \(P) P - mean_over_tones)
+  idx <- split(seq_len(ncol(X)), by)
+  map_dbl(idx, \(j) mean(map_dbl(centered, \(P) mean(abs(rowSums(P[, j, drop = FALSE]))))))
+}
+
+cf <- counterfactual(person_rows)
+choice <- tone_choice_importance(cf, g$beta, colMeans(X), feature_map$variable)
+tibble(variable = names(choice), mean_abs_centered_shap = choice) |>
+  left_join(distinct(feature_map, variable, kind), by = "variable") |>
+  arrange(desc(mean_abs_centered_shap)) |>
+  mutate(mean_abs_centered_shap = round(mean_abs_centered_shap, 4)) |>
+  print(n = Inf)
+
+# Which tone the model ranks first, by person (informal)
+pred_tone <- sapply(cf, \(Z) g$intercept + drop(Z %*% g$beta))
+colnames(pred_tone) <- str_remove(tone_cols, "^tone_")
+table(colnames(pred_tone)[max.col(pred_tone)]) / nrow(pred_tone)
+```
+
+# Bootstrap intervals
+
+Respondents resampled with replacement; the glmnet refitted at the selected mixture and
+penalty; SHAP centered at the resample's own feature means.
+```{r}
+#| label: bootstrap
+boot <- withr::with_seed(102030, map(seq_len(params$n_boot), \(b) {
+  ids <- sample(unique(subid), replace = TRUE)
+  rows <- unlist(map(ids, \(s) which(subid == s)), use.names = FALSE)
+  Xb <- X[rows, , drop = FALSE]
+  gb <- fit_glmnet(Xb, y[rows])
+  phib <- linear_shap(Xb, gb$beta)
+  cfb <- counterfactual(Xb[!duplicated(subid[rows]), , drop = FALSE])
+  tibble(variable = names(group_importance(phib, feature_map$variable)),
+         global = group_importance(phib, feature_map$variable),
+         choice = tone_choice_importance(cfb, gb$beta, colMeans(Xb), feature_map$variable)[variable])
+})) |>
+  list_rbind(names_to = "boot")
+
+summary_tbl <- boot |>
+  summarise(across(c(global, choice),
+                   list(lo = \(x) quantile(x, .025), hi = \(x) quantile(x, .975))),
+            .by = variable) |>
+  left_join(select(global, variable, kind, global = mean_abs_shap), by = "variable") |>
+  left_join(tibble(variable = names(choice), choice = choice), by = "variable") |>
+  select(variable, kind, global, global_lo, global_hi, choice, choice_lo, choice_hi) |>
+  arrange(desc(global))
+
+summary_tbl |>
+  mutate(across(where(is.double), \(x) round(x, 4))) |>
+  print(n = Inf, width = Inf)
+
+# How often each variable ranks in the top 3 for choosing tones
+boot |>
+  mutate(rank = rank(-choice, ties.method = "first"), .by = boot) |>
+  summarise(pct_top3 = mean(rank <= 3), .by = variable) |>
+  arrange(desc(pct_top3)) |>
+  filter(pct_top3 > 0)
+```
+
+# Figures
+
+```{r}
+#| label: fig-shap-global
+#| fig-cap: "Global importance: mean |SHAP| over all ratings, with 95% bootstrap intervals."
+#| fig-height: 5
+summary_tbl |>
+  mutate(variable = reorder(variable, global)) |>
+  ggplot(aes(x = global, y = variable, fill = kind)) +
+  geom_col() +
+  geom_errorbarh(aes(xmin = global_lo, xmax = global_hi), height = 0.3) +
+  labs(x = "Mean |SHAP| (rating points)", y = NULL, fill = NULL)
+```
+
+```{r}
+#| label: fig-shap-choice
+#| fig-cap: "Importance for choosing tones: mean |SHAP| centered across each person's five predicted informal ratings, with 95% bootstrap intervals."
+#| fig-height: 5
+summary_tbl |>
+  filter(kind != "message" | variable == "message_tone") |>
+  mutate(variable = reorder(variable, choice)) |>
+  ggplot(aes(x = choice, y = variable, fill = kind)) +
+  geom_col() +
+  geom_errorbarh(aes(xmin = choice_lo, xmax = choice_hi), height = 0.3) +
+  labs(x = "Mean |centered SHAP| (rating points)", y = NULL, fill = NULL)
+```
+
+# Results
+
+To be recorded after rendering.

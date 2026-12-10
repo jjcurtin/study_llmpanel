@@ -1,0 +1,138 @@
+---
+title: "Check: fielded survey wording (role-play, items, instructions)"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+Prints the exact wording of the fielded survey from its Qualtrics definition, so the
+report's descriptions can be checked against it: the role-play instructions (report
+4.2), the helpfulness item and its response scale (4.3), the tone and formality
+preference items (Table 1), and any other instruction text. Rating questions are
+summarized rather than printed in full, since `check_message_sets.qmd` already matched
+their message text.
+
+# Setup
+```{r}
+library(tidyverse)
+
+source("https://github.com/jjcurtin/lab_support/blob/main/format_path.R?raw=true")
+source("https://github.com/jjcurtin/lab_support/blob/main/get_credentials.R?raw=true")
+
+token <- get_credentials("qualtrics",
+                         here::here(format_path("other"), "credentials.csv")) |>
+  pull(token)
+survey_id <- "SV_dbAKSR75ATWSo2q"
+root_url <- "https://uwmadison.co1.qualtrics.com"
+
+def <- httr2::request(str_c(root_url, "/API/v3/survey-definitions/", survey_id)) |>
+  httr2::req_headers(`X-API-TOKEN` = token) |>
+  httr2::req_perform() |>
+  httr2::resp_body_json()
+
+clean <- \(x) x |>
+  str_replace_all("<br\\s*/?>", "\n") |>
+  str_replace_all("<[^>]+>", " ") |>
+  str_replace_all("&nbsp;|&#160;", " ") |>
+  str_replace_all("&amp;", "&") |>
+  str_replace_all("[ \t]+", " ") |>
+  str_trim()
+
+answers_text <- \(q) {
+  an <- q$Answers
+  if (is.null(an) || length(an) == 0) return(NA_character_)
+  ord <- unlist(q$AnswerOrder %||% names(an))
+  paste(map_chr(as.character(ord), \(k) clean(an[[k]]$Display %||% "")), collapse = " | ")
+}
+
+choices_text <- \(q) {
+  ch <- q$Choices
+  if (is.null(ch) || length(ch) == 0) return(NA_character_)
+  ord <- unlist(q$ChoiceOrder %||% names(ch))
+  paste(map_chr(as.character(ord), \(k) clean(ch[[k]]$Display %||% "")), collapse = " | ")
+}
+
+questions <- map(def$result$Questions, \(q) tibble(
+  qid = q$QuestionID %||% NA_character_,
+  tag = q$DataExportTag %||% NA_character_,
+  type = paste(q$QuestionType %||% "", q$Selector %||% ""),
+  text = clean(q$QuestionText %||% ""),
+  choices = choices_text(q),
+  answers = answers_text(q))) |>
+  list_rbind()
+
+is_rating <- str_detect(questions$tag, "^\\d_(hi|hd|li)_\\d+_[fi][a-z]$")
+c(questions = nrow(questions), rating_questions = sum(is_rating))
+```
+
+# Survey order
+
+Blocks in the order the survey flow defines them, with the questions in each.
+```{r}
+blocks <- def$result$Blocks
+block_tbl <- imap(blocks, \(b, id) tibble(
+  block_id = id,
+  block = b$Description %||% NA_character_,
+  qids = list(map_chr(keep(b$BlockElements %||% list(), \(e) identical(e$Type, "Question")),
+                      \(e) e$QuestionID)))) |>
+  list_rbind()
+
+block_tbl |>
+  mutate(n_questions = map_int(qids, length),
+         tags = map_chr(qids, \(q) paste(head(questions$tag[match(q, questions$qid)], 6),
+                                         collapse = ", "))) |>
+  select(block, n_questions, tags) |>
+  print(n = Inf, width = Inf)
+```
+
+# Rating questions
+
+The stem and response scale of the rating questions, with how many share each.
+```{r}
+ratings <- questions |> filter(is_rating)
+
+# Text with the message removed: what is left is the stem around it
+msgs <- map_chr(
+  c(str_c("version2/survey", 1:4, "/production_messages.csv")),
+  \(f) here::here("qualtrics_panel", "output", "prod_messages", f)) |>
+  map(\(f) read_csv(f, show_col_types = FALSE)) |>
+  list_rbind() |>
+  pull(generated_message)
+
+stem_of <- \(t) {
+  for (m in msgs) t <- str_replace(t, fixed(clean(m)), "[MESSAGE]")
+  t
+}
+
+ratings |>
+  mutate(stem = map_chr(text, stem_of)) |>
+  count(stem, choices, answers, type, sort = TRUE) |>
+  print(width = Inf)
+```
+
+# Every other question, in full
+
+Includes the role-play and other instruction screens, the tone and formality preference
+items, screening, attention checks and demographics.
+```{r}
+#| results: asis
+others <- questions |>
+  filter(!is_rating) |>
+  mutate(order = match(qid, unlist(block_tbl$qids))) |>
+  arrange(order)
+
+for (i in seq_len(nrow(others))) {
+  q <- others[i, ]
+  cat("\n\n**", q$tag, "** (", q$qid, ", ", q$type, ")\n\n", sep = "")
+  cat("> ", str_replace_all(q$text, "\n", "\n> "), "\n", sep = "")
+  if (!is.na(q$choices)) cat("\n*Choices:* ", q$choices, "\n", sep = "")
+  if (!is.na(q$answers)) cat("\n*Scale:* ", q$answers, "\n", sep = "")
+}
+```

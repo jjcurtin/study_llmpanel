@@ -1,0 +1,373 @@
+---
+title: "Causal Forest and Policy Tree as Assignment Methods: Comparison With Model Order"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Created 2026-12-10. Re-render 2026-12-10: added one-tone versions of model order and the
+causal forest, to compare with the policy tree's one tone. Rendered on the real data on
+2026-12-10 with no errors. It fits a multi-arm causal forest
+(two versions) and a depth-2 policy tree in each of 30 training folds, informal messages
+only, so expect 20 to 60 minutes. Requires the `grf` and `policytree` packages.
+
+## Purpose
+
+Every assignment method so far predicts ratings and then ranks tones. This script tries
+two methods that aim at the assignment decision itself:
+
+-   **Causal forest order.** A multi-arm causal forest (Athey, Tibshirani & Wager, 2019;
+    `grf::multi_arm_causal_forest()`) estimates, for each person, how much higher they
+    would rate each tone than a reference tone, given their covariates. The three tones
+    with the largest estimated effects get 50/30/20. Ranking by the effects is the same
+    as ranking by predicted ratings, so this differs from the earlier methods only in how
+    the forest is fitted: it targets the differences between tones rather than the
+    ratings themselves, which is where the person-level information lies.
+    -   Covariates: the five tone preferences, formality preference and the demographics
+        (age, sex, orientation, ethnicity, minority status, education and income).
+    -   Treatment: the message's tone. Every respondent rated messages in every tone, so
+        the tone shares are known from the design and are passed in (`W.hat`) rather than
+        estimated.
+    -   Clustered by respondent, so each tree's honest split and the out-of-bag
+        estimates keep a person's messages together.
+    -   **No demographics**: the same with preferences only.
+-   **Policy tree.** A depth-2 policy tree (Athey & Wager, 2021; Sverdrup et al., 2020;
+    `policytree::policy_tree()`) is fitted to the forest's doubly robust scores,
+    averaged within respondent. It finds the rule with at most two splits ("if norms
+    preference is above x, ...") that maximizes the estimated mean rating. The tree uses
+    preferences only, so the rule could be asked as survey questions and does not assign
+    tone by demographic group. It gives one tone per person, so it is scored two ways:
+    -   **Policy tree (one tone)**: 100% to the tone the tree picks, compared with
+        **mean-only** (everyone gets the single tone with the highest mean).
+    -   **Policy tree + population order**: 50% to the tree's tone, then 30% and 20% to
+        the next two tones in the training sample's mean order, compared with **fixed
+        top three**.
+-   **Model order**, **fixed top three**, **mean-only** and the **even split** (the
+    baseline for gains), as in `finalist_methods.qmd`.
+
+Folds and seed match `finalist_methods.qmd`, `methods_xgboost.qmd` and
+`methods_random_forest.qmd`, so model order, fixed top three, mean-only and the even
+split should match those renders exactly (informal model order 5.46).
+
+The pooled-styles version is left out: the decision is about informal messages, and the
+earlier renders gave the same ordering of methods for both.
+
+## Setup
+
+```{r}
+#| label: Setup
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+source(here::here("scripts", "functions_assignment.R"))
+
+stopifnot("Install the grf and policytree packages to render this script" =
+            requireNamespace("grf", quietly = TRUE) &&
+              requireNamespace("policytree", quietly = TRUE))
+packageVersion("grf")
+packageVersion("policytree")
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+panel_long <- format_eda(raw_panel, long = TRUE)
+
+cv_repeats <- 6
+cv_folds <- 5
+n_boot <- 2000
+harm_threshold <- 0.25
+
+# Forest and tree settings
+cf_trees <- 2000
+cf_threads <- 4      # fixed so the forests are reproducible (grf results depend on it)
+tree_depth <- 2
+
+set.seed(102030)
+```
+
+```{r}
+#| label: Data
+prefs <- prep_preferences(panel_long)
+ids <- prefs$ids
+n <- prefs$n
+P <- prefs$P
+
+s_inf <- prep_style("informal")
+md_inf <- prep_model_data("informal")
+
+# Person-level covariates, rows in the order of `ids`
+pref_terms <- c(paste0("pref_", tone_levels), "pref_formality")
+dem_terms <- c("dem_age", "dem_sex", "dem_orientation", "dem_ethnicity",
+               "dem_minority", "dem_edu", "dem_income_10k")
+person <- md_inf |>
+  distinct(subid, across(all_of(c(pref_terms, dem_terms))))
+person <- person[match(ids, person$subid), ]
+stopifnot(identical(person$subid, ids))
+
+# grf handles missing covariates itself, so keep rows with a missing demographic
+x_form <- as.formula(paste("~", paste(c(pref_terms, dem_terms), collapse = " + ")))
+X_all <- model.matrix(x_form, model.frame(x_form, person, na.action = na.pass))[, -1, drop = FALSE]
+X_pref <- as.matrix(person[, pref_terms])
+stopifnot(nrow(X_all) == n, !anyNA(X_pref))
+colnames(X_all)
+colSums(is.na(X_all))
+
+# Messages per respondent and tone (balance of the design)
+md_inf |>
+  count(subid, tone) |>
+  summarise(min = min(n), median = median(n), max = max(n), .by = tone)
+```
+
+# Causal Forest and Policy Tree
+
+One forest per training fold (and covariate set), cached and shared by the methods that
+use it. Each fit gets its own seed derived from the training rows, as in the tree-based
+orders of `methods_random_forest.qmd`.
+
+```{r}
+#| label: Fitting
+cf_cache <- new.env()
+
+fit_cf <- function(train, X) {
+  key <- paste(ncol(X), length(train), sum(as.numeric(train)), sum(as.numeric(train)^2))
+  if (is.null(cf_cache[[key]])) {
+    d <- filter(md_inf, subid %in% ids[train])
+    row <- match(d$subid, ids)
+    W <- factor(d$tone, levels = tone_levels)
+    w_share <- as.numeric(table(W)) / length(W)
+    W_hat <- matrix(w_share, nrow(d), length(tone_levels), byrow = TRUE,
+                    dimnames = list(NULL, tone_levels))
+    forest <- grf::multi_arm_causal_forest(
+      X = X[row, , drop = FALSE], Y = d$rating_num, W = W, W.hat = W_hat,
+      clusters = row, num.trees = cf_trees, num.threads = cf_threads,
+      seed = sum(as.numeric(train)^2) %% 1e7)
+    # Doubly robust scores averaged within respondent, for the policy tree
+    gamma <- policytree::double_robust_scores(forest)
+    gamma_person <- rowsum(gamma, row) / as.vector(table(row))
+    rows_person <- as.integer(rownames(gamma_person))
+    tree <- policytree::policy_tree(X_pref[rows_person, , drop = FALSE], gamma_person,
+                                    depth = tree_depth)
+    cf_cache[[key]] <- list(forest = forest, tree = tree)
+  }
+  cf_cache[[key]]
+}
+
+top_weights <- function(scores, slot_w) {
+  t(apply(scores, 1, \(p) {
+    w <- numeric(length(tone_levels))
+    w[order(-p)[seq_along(slot_w)]] <- slot_w
+    set_names(w, tone_levels)
+  }))
+}
+
+# Top three tones by the forest's estimated effects (reference tone = 0)
+cf_order <- function(slot_w, X) {
+  function(top, rows, train) {
+    g <- fit_cf(train, X)
+    tau <- predict(g$forest, X[rows, , drop = FALSE])$predictions[, , 1, drop = TRUE]
+    tau <- matrix(tau, nrow = length(rows))
+    top_weights(cbind(0, tau), slot_w)
+  }
+}
+
+# Policy tree's tone in the first slot; remaining slots in the training mean order
+policy_method <- function(slot_w, X) {
+  function(top, rows, train) {
+    g <- fit_cf(train, X)
+    pick <- tone_levels[predict(g$tree, X_pref[rows, , drop = FALSE])]
+    t(vapply(pick, \(tn) {
+      ord <- c(tn, setdiff(top, tn))
+      w <- set_names(numeric(length(tone_levels)), tone_levels)
+      w[ord[seq_along(slot_w)]] <- slot_w
+      w
+    }, numeric(length(tone_levels))))
+  }
+}
+```
+
+# Methods
+
+```{r}
+#| label: Methods
+methods <- list(
+  "Even split"                    = fixed(rep(1 / 5, 5)),
+  "Mean-only"                     = fixed(1),
+  "Fixed top three"               = fixed(c(.50, .30, .20)),
+  "Model order"                   = model_order(c(.50, .30, .20), md_inf),
+  "Causal forest order"           = cf_order(c(.50, .30, .20), X_all),
+  "Causal forest order, no demographics" = cf_order(c(.50, .30, .20), X_pref),
+  "Policy tree (one tone)"        = policy_method(1, X_all),
+  "Policy tree + population order" = policy_method(c(.50, .30, .20), X_all),
+  # One-tone versions of the other personalized methods, added 2026-12-10 to tell
+  # whether the policy tree's one-tone gain is the tree's or comes from giving one tone
+  "Model order (one tone)"        = model_order(1, md_inf, tiers = FALSE),
+  "Causal forest (one tone)"      = cf_order(1, X_all))
+baseline <- "Even split"
+```
+
+# Held-Out Scores
+
+```{r}
+#| label: Evaluate
+# The first random draw after the seed, as in finalist_methods.qmd
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+e <- c(evaluate_methods(methods, s_inf$M, folds, cv_repeats),
+       list(sd_resid = s_inf$sd_resid, n_per_tone = s_inf$n_per_tone))
+
+metrics_vs_even <- function(e, nm) {
+  g <- e$values[, nm] - e$values[, baseline]
+  W_diff <- e$weights[[nm]] - e$weights[[baseline]]
+  noise_var <- e$sd_resid^2 / e$n_per_tone * rowSums(W_diff^2)
+  true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+  tibble(held_out_mean = mean(e$values[, nm]),
+         gain = mean(g),
+         sd_gain = true_sd,
+         pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+         pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd),
+         pct_worse_raw = if (nm == baseline) NA_real_ else mean(g < 0))
+}
+
+results <- map(set_names(names(methods)), \(nm) metrics_vs_even(e, nm)) |>
+  list_rbind(names_to = "method") |>
+  arrange(desc(held_out_mean))
+
+results |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## Paired comparisons
+
+Each row is `a` minus `b`, with a 95% respondent bootstrap interval (not adjusted for
+multiple comparisons). `pct_changed` is the share of respondents whose held-out rotation
+differs between the two methods.
+
+```{r}
+#| label: Paired
+comparisons <- list(
+  c("Causal forest order", "Model order"),
+  c("Causal forest order", "Causal forest order, no demographics"),
+  c("Causal forest order", "Fixed top three"),
+  c("Policy tree + population order", "Model order"),
+  c("Policy tree + population order", "Fixed top three"),
+  c("Policy tree (one tone)", "Mean-only"),
+  c("Policy tree (one tone)", "Model order (one tone)"),
+  c("Policy tree (one tone)", "Causal forest (one tone)"),
+  c("Model order (one tone)", "Mean-only"),
+  c("Model order (one tone)", "Model order"),
+  c("Model order", "Fixed top three"))
+
+paired <- withr::with_seed(102030, {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(comparisons, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    changed <- rowSums(abs(e$weights[[pr[1]]] - e$weights[[pr[2]]])) > 1e-9
+    tibble(a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           dz = mean(d) / sd(d), pct_changed = mean(changed))
+  }) |> list_rbind()
+})
+
+paired |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## What each method assigns
+
+Tone shares across all held-out rotations (averaged over the six repeats).
+
+```{r}
+#| label: Tone Shares
+map(names(methods)[-1], \(nm) as_tibble(t(colMeans(e$weights[[nm]]))) |>
+      mutate(method = nm, .before = 1)) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+## Stability of the policy tree across folds
+
+The rule each of the 30 training folds found: the variable and cut point at the root,
+and the tones at the leaves. A rule that changes from fold to fold is not one to hand to
+message designers.
+
+```{r}
+#| label: Tree Stability
+describe_tree <- function(tree) {
+  nd <- tree$nodes
+  leaf_action <- \(node) if (isTRUE(node$is_leaf)) tone_levels[node$action] else NA_character_
+  root <- nd[[1]]
+  if (isTRUE(root$is_leaf)) {
+    return(tibble(root_var = NA_character_, root_cut = NA_real_,
+                  rule = paste("everyone:", tone_levels[root$action])))
+  }
+  left <- nd[[root$left_child]]
+  right <- nd[[root$right_child]]
+  side <- function(node) {
+    if (isTRUE(node$is_leaf)) return(tone_levels[node$action])
+    paste0("[", colnames(X_pref)[node$split_variable], " <= ", round(node$split_value, 2),
+           ": ", tone_levels[nd[[node$left_child]]$action], " / ",
+           tone_levels[nd[[node$right_child]]$action], "]")
+  }
+  tibble(root_var = colnames(X_pref)[root$split_variable],
+         root_cut = root$split_value,
+         rule = paste0(colnames(X_pref)[root$split_variable], " <= ",
+                       round(root$split_value, 2), ": ", side(left), " | else: ", side(right)))
+}
+
+fold_trees <- map(folds, \(test) {
+  train <- setdiff(seq_len(n), test)
+  describe_tree(fit_cf(train, X_all)$tree)
+}) |> list_rbind()
+
+fold_trees |> count(root_var, sort = TRUE)
+fold_trees |> count(rule, sort = TRUE) |> print(n = 30, width = Inf)
+```
+
+# Full-Sample Fit
+
+For description only: the forest and policy tree fitted to all respondents. Effects are
+relative to the reference tone (`r tone_levels[1]`).
+
+```{r}
+#| label: Full Sample
+full <- fit_cf(seq_len(n), X_all)
+
+# Average effect of each tone against the reference tone
+grf::average_treatment_effect(full$forest)
+
+# Which covariates the forest split on most
+tibble(variable = colnames(X_all),
+       importance = as.numeric(grf::variable_importance(full$forest))) |>
+  arrange(desc(importance)) |>
+  mutate(importance = round(importance, 3))
+
+full$tree
+describe_tree(full$tree)
+
+# Share of respondents the full-sample tree assigns to each tone
+table(tone_levels[predict(full$tree, X_pref)]) / n
+```
+
+# Summary for the Report
+
+To be recorded after rendering. Model order, fixed top three, mean-only and the even
+split should reproduce `finalist_methods.qmd` (informal model order 5.46); if they do
+not, the folds have drifted.
+
+-   Causal forest order: ___ (difference from model order ___ [___, ___]).
+-   Policy tree + population order vs fixed top three: ___.
+-   Policy tree (one tone) vs mean-only: ___.
+-   The rule: ___; found in ___ of 30 folds.

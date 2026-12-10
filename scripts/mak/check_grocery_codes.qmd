@@ -1,0 +1,101 @@
+---
+title: "Check: did the 131 uncoded grocery answers pass the automated check?"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+Table 2 of the report lists 131 of the 510 grocery answers as "No code assigned". In
+`scripts/mak/3a_get_gps.qmd`, manual review covered every partial match and every full
+match that Google did not type as a grocery store or supermarket; anything not
+reviewed was left uncoded. So the 131 should be exactly the answers that were a full
+match *and* typed as a grocery store or supermarket. This script recomputes both
+automated flags from the saved geocoding output and cross-tabulates them against the
+codes.
+
+It uses `grocer_gps_510.rds` (the full geocode output for the 510 eligible answers, in
+the repository root) and `gps_info.csv` (one row per answer with its code). The two are
+assumed to be in the same order; the alignment check below tests that.
+
+# Setup
+```{r}
+library(tidyverse)
+
+gps <- readRDS(here::here("grocer_gps_510.rds"))
+info <- read_csv(here::here("gps_info.csv"), show_col_types = FALSE)
+
+c(geocode_results = length(gps), answers = nrow(info))
+stopifnot(length(gps) == nrow(info))
+```
+
+# Automated flags
+Same definitions as `3a_get_gps.qmd`: a partial match on the first result, and whether
+any result is typed `grocery_or_supermarket` or `supermarket`.
+```{r}
+first_result <- \(x) tryCatch(x$results[[1]], error = \(e) NULL)
+
+flags <- tibble(
+  partial_match = map_lgl(gps, \(x) {
+    pm <- first_result(x)$partial_match
+    if (is.null(pm)) FALSE else isTRUE(pm)
+  }),
+  grocery_type = map_lgl(gps, \(x) {
+    types <- unlist(lapply(tryCatch(x$results, error = \(e) list()), \(r) r$types))
+    any(c("grocery_or_supermarket", "supermarket") %in% types)
+  }),
+  any_result = map_lgl(gps, \(x) !is.null(first_result(x))),
+  geo_lat = map_dbl(gps, \(x) first_result(x)$geometry$location$lat %||% NA_real_),
+  geo_lng = map_dbl(gps, \(x) first_result(x)$geometry$location$lng %||% NA_real_))
+
+d <- bind_cols(info, flags) |>
+  mutate(grocery_code = replace_na(grocery_code, "no code assigned"),
+         passed_automated = any_result & !partial_match & grocery_type)
+```
+
+## Alignment check
+For answers whose coordinates were not edited by hand, the geocoded point should equal
+the stored grocery coordinates. A high share of near-exact agreement means the two files
+are in the same order.
+```{r}
+d |>
+  mutate(km = sqrt(((geo_lat - grocery_latitude) * 111)^2 +
+                     ((geo_lng - grocery_longitude) * 111 * cos(grocery_latitude * pi / 180))^2),
+         uncoded = grocery_code == "no code assigned") |>
+  summarise(n_compared = sum(!is.na(km)),
+            within_0.1_km = mean(km < 0.1, na.rm = TRUE),
+            within_5_km = mean(km < 5, na.rm = TRUE),
+            .by = uncoded)
+```
+
+# Result
+```{r}
+d |>
+  count(grocery_code, passed_automated) |>
+  pivot_wider(names_from = passed_automated, names_prefix = "passed_", values_from = n,
+              values_fill = 0) |>
+  arrange(desc(passed_FALSE + passed_TRUE))
+
+# The answer: every uncoded answer should have passed, and every answer that passed
+# should be uncoded (or coded after a second look)
+d |>
+  summarise(uncoded = sum(grocery_code == "no code assigned"),
+            uncoded_passed = sum(grocery_code == "no code assigned" & passed_automated),
+            passed_total = sum(passed_automated),
+            passed_but_coded = sum(passed_automated & grocery_code != "no code assigned"))
+
+# Any uncoded answer that did not pass, and why
+d |>
+  filter(grocery_code == "no code assigned", !passed_automated) |>
+  count(any_result, partial_match, grocery_type)
+```
+
+# Result notes
+
+To be recorded after rendering.

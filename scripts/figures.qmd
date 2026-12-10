@@ -1,0 +1,357 @@
+---
+title: "Figures for the Capstone Report"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 2
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Created 2026-12-07. Rendered on the real data on 2026-12-10 with no errors. Section 3 fits the model order
+method in each of 30 training folds for two style settings, so expect several minutes.
+
+Each figure is shown here and saved as a 300 dpi PNG in `scripts/figures/` for the
+Word version of the report. The held-out values in Section 3 use the same methods,
+folds and seed as `finalist_methods.qmd`, so they match Table 25.
+
+## Purpose
+
+The report has one figure (the participant flow). These are the figures the roadmap
+lists as missing:
+
+1.  **Tone by style.** Mean helpfulness of each tone in each style (Sections 7.3 and
+    7.4).
+2.  **Ratings by preference tier.** How each tone was rated by people who placed it in
+    their lowest, middle or highest preference tier (Section 7.5, Table 9).
+3.  **Finalists: helpfulness against who is worse off.** Held-out mean against the
+    estimated share worse off than an even split (Section 7.9, Table 25).
+4.  **How far the finalists get.** The finalists on one scale from the even split to
+    the noise-free ceiling (Section 7.9).
+5.  **Survey order.** Mean stated preference against mean rating, by survey order
+    (Section 7.10).
+
+## Setup
+
+```{r}
+#| label: Setup
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+source(here::here("scripts", "functions_assignment.R"))
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+panel_long <- format_eda(raw_panel, long = TRUE)
+
+# Where the PNGs go
+fig_dir <- here::here("scripts", "figures")
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+save_fig <- function(p, name, width = 7, height = 4.5) {
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p, width = width, height = height,
+         dpi = 300, bg = "white")
+  p
+}
+
+# One look for every figure: plain theme, colour-blind-safe colours (Okabe-Ito)
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title.position = "plot",
+                  legend.position = "top"))
+style_colours <- c(formal = "#E69F00", informal = "#0072B2")
+tone_labels <- c(norms = "Norms", acknowledging = "Acknowledging",
+                 legitimizing = "Legitimizing", self_efficacy = "Self-efficacy",
+                 value_affirmation = "Value affirmation")
+
+# Settings shared with finalist_methods.qmd
+cv_repeats <- 6
+cv_folds <- 5
+harm_threshold <- 0.25
+set.seed(102030)
+```
+
+# 1. Tone by Style
+
+Each respondent's mean rating of each tone in each style (three messages each), then
+the mean across respondents with a 95% interval. Tones run from lowest to highest mean
+rating, pooled across styles. Intervals are between-person, so they are wider than the
+within-person comparisons the tests use.
+
+```{r}
+#| label: Fig Tone Style
+#| fig-width: 7
+#| fig-height: 4.5
+tone_order <- panel_long |>
+  summarise(m = mean(rating_num, na.rm = TRUE), .by = tone) |>
+  arrange(m) |>
+  pull(tone)
+
+fig1_data <- panel_long |>
+  summarise(rating = mean(rating_num, na.rm = TRUE), .by = c(subid, tone, style)) |>
+  summarise(mean = mean(rating), se = sd(rating) / sqrt(n()), n = n(),
+            .by = c(tone, style)) |>
+  mutate(tone = factor(tone, levels = tone_order, labels = tone_labels[tone_order]))
+
+fig1_data |> mutate(across(c(mean, se), \(x) round(x, 2))) |> arrange(tone, style)
+
+fig1 <- fig1_data |>
+  ggplot(aes(x = mean, y = tone, colour = style)) +
+  geom_pointrange(aes(xmin = mean - 1.96 * se, xmax = mean + 1.96 * se),
+                  position = position_dodge(width = 0.5), size = 0.4) +
+  scale_colour_manual(values = style_colours, labels = str_to_sentence) +
+  labs(x = "Mean helpfulness (1-7)", y = NULL, colour = NULL,
+       title = "Informal messages were rated higher in every tone",
+       subtitle = "Mean rating with 95% interval, n = 424")
+save_fig(fig1, "fig_tone_by_style")
+```
+
+# 2. Ratings by Preference Tier
+
+For each respondent and tone: the tone is in their **highest** tier if it shares their
+highest preference score, their **lowest** tier if it shares their lowest, and **middle**
+otherwise. The 55 respondents who gave all five tones the same score are left out. Points
+are the mean rating of that tone (all six messages) among respondents in each tier, with
+95% intervals; labels give the number of respondents.
+
+A steep rise means the stated preference tells you how that tone will be rated; a flat
+line means people rate the tone the same whatever they say.
+
+```{r}
+#| label: Fig Preference Tier
+#| fig-width: 9
+#| fig-height: 4
+prefs_long <- panel_long |>
+  distinct(subid, across(all_of(pref_cols))) |>
+  pivot_longer(all_of(pref_cols), names_to = "tone", names_prefix = "pref_",
+               values_to = "pref") |>
+  mutate(top = max(pref), bottom = min(pref), .by = subid) |>
+  filter(top > bottom) |>                       # drop straightliners
+  mutate(tier = case_when(pref == top ~ "Highest",
+                          pref == bottom ~ "Lowest",
+                          .default = "Middle"),
+         tier = factor(tier, levels = c("Lowest", "Middle", "Highest")))
+
+n_distinct(prefs_long$subid)   # respondents kept
+
+fig2_data <- panel_long |>
+  summarise(rating = mean(rating_num, na.rm = TRUE), .by = c(subid, tone)) |>
+  inner_join(prefs_long |> select(subid, tone, tier), by = c("subid", "tone")) |>
+  summarise(mean = mean(rating), se = sd(rating) / sqrt(n()), n = n(),
+            .by = c(tone, tier)) |>
+  mutate(tone = factor(tone, levels = rev(tone_order), labels = tone_labels[rev(tone_order)]))
+
+fig2_data |> mutate(across(c(mean, se), \(x) round(x, 2))) |> arrange(tone, tier)
+
+fig2 <- fig2_data |>
+  ggplot(aes(x = tier, y = mean, group = tone)) +
+  geom_line(colour = "grey60") +
+  geom_pointrange(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se),
+                  colour = "#0072B2", size = 0.3) +
+  geom_text(aes(label = n), vjust = -1.2, size = 2.8, colour = "grey40") +
+  facet_wrap(~tone, nrow = 1) +
+  labs(x = "Where the tone sits in the person's own preferences", y = "Mean rating (1-7)",
+       title = "Preferences predicted ratings of norms and value affirmation, not of self-efficacy",
+       subtitle = "Mean rating of each tone by preference tier, with 95% intervals; labels are n")
+save_fig(fig2, "fig_preference_tier", width = 10, height = 4)
+```
+
+# 3. Finalists: Helpfulness Against Who Is Worse Off
+
+The finalist methods scored held out, as in `finalist_methods.qmd`. Better methods sit
+to the right (higher mean) and lower (fewer people worse off than an even split). The
+share worse off is noise-corrected and assumes true gains are roughly normal.
+
+```{r}
+#| label: Finalist Data
+prefs <- prep_preferences(panel_long)
+ids <- prefs$ids
+n <- prefs$n
+P <- prefs$P
+
+style_data <- list("Pooled styles" = prep_style("both"),
+                   "Informal only" = prep_style("informal"))
+model_data <- list("Pooled styles" = prep_model_data("both"),
+                   "Informal only" = prep_model_data("informal"))
+
+make_methods <- function(md, M) {
+  list(
+    "Even split"              = fixed(rep(1 / 5, 5)),
+    "Fixed top three"         = fixed(c(.50, .30, .20)),
+    "Own order drop 2"        = own_top_three(c(.50, .30, .20), ties = "sample"),
+    "Model order"             = model_order(c(.50, .30, .20), md),
+    "Single best tone"        = fixed(1),
+    "Best case (own ratings)" = best_case_top_three(M, c(.50, .30, .20)))
+}
+baseline <- "Even split"
+methods_by_style <- imap(model_data, \(md, s) make_methods(md, style_data[[s]]$M))
+
+# The first random draw after the seed, as in finalist_methods.qmd
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(methods_by_style[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Mean, gain over the even split, and the noise-corrected share worse off (as
+# metrics_vs_even() in finalist_methods.qmd)
+metrics <- imap(evaluated, \(e, style_nm) {
+  map(set_names(names(methods_by_style[[style_nm]])), \(nm) {
+    g <- e$values[, nm] - e$values[, baseline]
+    W_diff <- e$weights[[nm]] - e$weights[[baseline]]
+    noise_var <- e$sd_resid^2 / e$n_per_tone * rowSums(W_diff^2)
+    true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+    tibble(held_out_mean = mean(e$values[, nm]), gain = mean(g),
+           pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+           pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd))
+  }) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |> list_rbind()
+
+# Noise-free 50/30/20 ceiling, with the same seed and draws as finalist_methods.qmd
+noise_free <- withr::with_seed(102030, imap(style_data, \(s, style_nm) {
+  mu <- colMeans(s$M)
+  n_sim <- 100000
+  tv <- matrix(rnorm(n_sim * length(mu), 0, s$sd_person_tone), ncol = length(mu)) +
+    matrix(mu, nrow = n_sim, ncol = length(mu), byrow = TRUE)
+  top3 <- t(apply(tv, 1, sort, decreasing = TRUE))[, 1:3]
+  tibble(styles = style_nm, ceiling = mean(top3 %*% c(.50, .30, .20)))
+}) |> list_rbind())
+
+# Check against Table 25
+metrics |> mutate(across(where(is.double), \(x) round(x, 3))) |> print(n = Inf)
+noise_free
+```
+
+```{r}
+#| label: Fig Tradeoff
+#| fig-width: 9
+#| fig-height: 4.5
+method_colours <- c("Fixed top three" = "grey45", "Own order drop 2" = "#E69F00",
+                    "Model order" = "#0072B2", "Single best tone" = "#D55E00")
+
+fig3_data <- metrics |>
+  filter(method %in% names(method_colours)) |>
+  mutate(styles = factor(styles, levels = c("Informal only", "Pooled styles")),
+         method = factor(method, levels = names(method_colours)))
+
+fig3 <- fig3_data |>
+  ggplot(aes(x = held_out_mean, y = pct_worse, colour = method)) +
+  geom_point(size = 3) +
+  geom_text(aes(label = method), vjust = -1, size = 3.2, show.legend = FALSE) +
+  facet_wrap(~styles) +
+  scale_colour_manual(values = method_colours, guide = "none") +
+  scale_y_continuous(labels = scales::percent, limits = c(0.15, 0.35)) +
+  scale_x_continuous(expand = expansion(mult = 0.25)) +
+  labs(x = "Held-out mean helpfulness (1-7)",
+       y = "Estimated share worse off\nthan an even split",
+       title = "Model order matched a single tone on informal messages with fewer people worse off",
+       subtitle = "Finalist methods scored on held-out respondents (n = 424); lower right is better")
+save_fig(fig3, "fig_finalists_tradeoff", width = 9, height = 4.5)
+```
+
+# 4. How Far the Finalists Get
+
+Every finalist on one scale per style setting, with the even split and the noise-free
+50/30/20 ceiling marked. The best case reads the ratings it is scored on, so it gains
+from rating noise and lands above the ceiling.
+
+```{r}
+#| label: Fig Ladder
+#| fig-width: 9
+#| fig-height: 4.5
+fig4_data <- metrics |>
+  bind_rows(noise_free |> transmute(styles, method = "Noise-free ceiling",
+                                    held_out_mean = ceiling)) |>
+  mutate(styles = factor(styles, levels = c("Informal only", "Pooled styles")),
+         kind = case_when(method %in% c("Even split", "Noise-free ceiling") ~ "Reference",
+                          method == "Best case (own ratings)" ~ "Not usable",
+                          method == "Single best tone" ~ "Breaks the variety standard",
+                          .default = "Meets the variety standard"))
+
+method_order <- fig4_data |>
+  filter(styles == "Informal only") |>
+  arrange(held_out_mean) |>
+  pull(method)
+
+fig4 <- fig4_data |>
+  mutate(method = factor(method, levels = method_order)) |>
+  ggplot(aes(x = held_out_mean, y = method, colour = kind)) +
+  geom_segment(aes(x = 5.15, xend = held_out_mean, yend = method), colour = "grey85") +
+  geom_point(size = 3) +
+  geom_text(aes(label = sprintf("%.2f", held_out_mean)), hjust = -0.4, size = 3,
+            show.legend = FALSE) +
+  facet_wrap(~styles) +
+  scale_colour_manual(values = c("Reference" = "grey50",
+                                 "Meets the variety standard" = "#0072B2",
+                                 "Breaks the variety standard" = "#D55E00",
+                                 "Not usable" = "grey75")) +
+  scale_x_continuous(limits = c(5.15, 5.82)) +
+  labs(x = "Held-out mean helpfulness (1-7)", y = NULL, colour = NULL,
+       title = "Model order reached about half of the way to the noise-free ceiling",
+       subtitle = "Finalist methods and benchmarks, held out (n = 424)")
+save_fig(fig4, "fig_finalists_ladder", width = 9, height = 4.5)
+```
+
+# 5. Survey Order
+
+Each respondent's mean stated preference across the five tones against their mean
+rating across all 30 messages, split by whether they gave preferences before or after
+rating the messages. The link is stronger when messages came first, which is why the
+registered model predicted better in that half (Section 7.10).
+
+```{r}
+#| label: Fig Survey Order
+#| fig-width: 8
+#| fig-height: 4.5
+order_data <- raw_panel |>
+  transmute(subid,
+            pref_order = factor(if_else(tone_order < message_order,
+                                        "Preferences first", "Messages first"),
+                                levels = c("Preferences first", "Messages first")))
+
+fig5_data <- panel_long |>
+  summarise(mean_rating = mean(rating_num, na.rm = TRUE), .by = subid) |>
+  left_join(prefs_long_all <- panel_long |>
+              distinct(subid, across(all_of(pref_cols))) |>
+              mutate(mean_pref = rowMeans(pick(all_of(pref_cols)))) |>
+              select(subid, mean_pref),
+            by = "subid") |>
+  inner_join(order_data, by = "subid") |>
+  drop_na(mean_pref, mean_rating, pref_order)
+
+fig5_r <- fig5_data |>
+  summarise(r = cor(mean_pref, mean_rating), n = n(), .by = pref_order) |>
+  mutate(label = sprintf("r = %.2f, n = %d", r, n))
+fig5_r
+
+fig5 <- fig5_data |>
+  ggplot(aes(x = mean_pref, y = mean_rating)) +
+  geom_point(alpha = 0.35, colour = "grey40") +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "#0072B2", fill = "#0072B2",
+              alpha = 0.15) +
+  geom_text(data = fig5_r, aes(label = label), x = -Inf, y = Inf, hjust = -0.1,
+            vjust = 1.5, size = 3.5) +
+  facet_wrap(~pref_order) +
+  labs(x = "Mean stated preference (five tones, 1-7)",
+       y = "Mean message rating (30 messages, 1-7)",
+       title = "Preferences tracked overall rating level more closely when given after the messages",
+       subtitle = "One point per respondent")
+save_fig(fig5, "fig_survey_order", width = 8, height = 4.5)
+```
+
+# Files Saved
+
+```{r}
+#| label: Files
+list.files(fig_dir, pattern = "\\.png$")
+```

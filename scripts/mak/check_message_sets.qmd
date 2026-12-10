@@ -1,0 +1,130 @@
+---
+title: "Check: which message file fed each survey version (x1_ to x4_)"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+The rating columns are named `x1_` to `x4_` (survey version), then context, question
+number and tone-style code (for example `x1_hi_1_fl_1`). The message text lives in
+`qualtrics_panel/output/prod_messages/version2/survey1` to `survey4`. The upload code
+leaves the export tags blank, so the tags were set by hand in Qualtrics and the mapping
+is not guaranteed by construction.
+
+This script downloads the fielded survey's definition, takes each rating question's
+export tag and question text, and finds the message file that contains that text. It
+reports, for each tag prefix, which file its messages came from, and whether the
+context and tone-style code in the tag agree with the file's labels.
+
+# Setup
+```{r}
+library(tidyverse)
+
+source("https://github.com/jjcurtin/lab_support/blob/main/format_path.R?raw=true")
+source("https://github.com/jjcurtin/lab_support/blob/main/get_credentials.R?raw=true")
+
+token <- get_credentials("qualtrics",
+                         here::here(format_path("other"), "credentials.csv")) |>
+  pull(token)
+survey_id <- "SV_dbAKSR75ATWSo2q"
+root_url <- "https://uwmadison.co1.qualtrics.com"
+```
+
+# Fielded survey definition
+```{r}
+def <- httr2::request(str_c(root_url, "/API/v3/survey-definitions/", survey_id)) |>
+  httr2::req_headers(`X-API-TOKEN` = token) |>
+  httr2::req_perform() |>
+  httr2::resp_body_json()
+
+norm <- function(x) {
+  x |>
+    str_replace_all("<[^>]+>", " ") |>
+    str_replace_all("&nbsp;|&#160;", " ") |>
+    str_replace_all("[‘’]", "'") |>
+    str_replace_all("[“”]", "\"") |>
+    str_squish() |>
+    str_to_lower()
+}
+
+questions <- map(def$result$Questions, \(q) tibble(
+  qid = q$QuestionID %||% NA_character_,
+  tag = q$DataExportTag %||% NA_character_,
+  text = norm(q$QuestionText %||% ""))) |>
+  list_rbind()
+
+# Rating questions: tags like 1_hi_1_fl
+ratings <- questions |>
+  filter(str_detect(tag, "^\\d_(hi|hd|li)_\\d+_[fi][a-z]$"))
+nrow(ratings)
+count(ratings, prefix = str_sub(tag, 1, 1))
+```
+
+# Message files
+```{r}
+path_msgs <- here::here("qualtrics_panel", "output", "prod_messages")
+
+files <- c(str_c("version2/survey", 1:4, "/production_messages.csv"),
+           str_c("version1/survey", 1:4, "/production_messages_part_", 1:4, ".csv"))
+
+msgs <- map(set_names(files), \(f) read_csv(here::here(path_msgs, f), show_col_types = FALSE)) |>
+  list_rbind(names_to = "file") |>
+  mutate(message = norm(generated_message),
+         context = case_when(lapse_risk == "high" & lapse_risk_change == "increasing" ~ "hi",
+                             lapse_risk == "high" & lapse_risk_change == "decreasing" ~ "hd",
+                             lapse_risk == "low" & lapse_risk_change == "increasing" ~ "li"),
+         style = str_sub(formality, 1, 1),
+         tone = str_sub(str_to_lower(message_category), 1, 1))
+count(msgs, file)
+```
+
+# Match each rating question to its message
+```{r}
+matched <- ratings |>
+  mutate(file = map_chr(text, \(t) {
+    hit <- msgs$file[map_lgl(msgs$message, \(m) str_detect(t, fixed(m)))]
+    if (length(hit) == 0) NA_character_ else paste(unique(hit), collapse = " + ")
+  }),
+  msg_row = map_int(text, \(t) {
+    i <- which(map_lgl(msgs$message, \(m) str_detect(t, fixed(m))))
+    if (length(i) == 0) NA_integer_ else i[1]
+  }))
+
+# The answer: tag prefix by the file its messages came from
+matched |>
+  count(prefix = str_sub(tag, 1, 1), file) |>
+  pivot_wider(names_from = prefix, names_prefix = "x", values_from = n, values_fill = 0)
+
+# Do the tag's context and tone-style code agree with the file's labels?
+matched |>
+  filter(!is.na(msg_row)) |>
+  mutate(tag_context = str_split_i(tag, "_", 2),
+         tag_style = str_sub(str_split_i(tag, "_", 4), 1, 1),
+         tag_tone = str_sub(str_split_i(tag, "_", 4), 2, 2),
+         file_context = msgs$context[msg_row],
+         file_style = msgs$style[msg_row],
+         file_tone = msgs$tone[msg_row]) |>
+  summarise(n = n(),
+            context_agrees = sum(tag_context == file_context),
+            style_agrees = sum(tag_style == file_style),
+            tone_agrees = sum(tag_tone == file_tone))
+
+# Any rating question whose text matched no file
+matched |>
+  filter(is.na(file)) |>
+  select(tag, text) |>
+  mutate(text = str_trunc(text, 120))
+```
+
+# Result
+
+To be recorded after rendering. Expected if the assumption holds: x1 matches only
+`version2/survey1`, x2 only `survey2`, and so on, 30 questions each, with every context,
+style and tone code agreeing.

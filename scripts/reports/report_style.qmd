@@ -106,6 +106,38 @@ style_diff |>
        subtitle = "p-values: paired t-test of formal vs. informal ratings within each group (unadjusted)")
 ```
 
+## Confidence intervals for the informal-minus-formal difference
+
+For the presentation. Each row gives a group's mean formal and informal ratings and a 95% confidence interval for the paired difference (informal minus formal, one value per respondent), so positive values mean informal was rated higher. The interval is for the within-person difference, not for either mean on its own. Groups are the half split used above (1–3 vs. 4–6) and the two extreme answers on the 6-point formality item (1 = strongly prefer informal, 6 = strongly prefer formal).
+
+```{r}
+ci_by <- function(d) {
+  tt <- t.test(d$diff, mu = 0)
+  tibble(n = nrow(d),
+         mean_formal = mean(d$formal),
+         mean_informal = mean(d$informal),
+         diff = mean(d$diff),
+         ci_lo = tt$conf.int[1],
+         ci_hi = tt$conf.int[2],
+         p = tt$p.value)
+}
+
+style_diff_ci <- bind_rows(
+  `Prefers informal (1-3)` = ci_by(filter(style_diff, pref_formality <= 3)),
+  `Prefers formal (4-6)`   = ci_by(filter(style_diff, pref_formality >= 4)),
+  `Strongly informal (1)`  = ci_by(filter(style_diff, pref_formality == 1)),
+  `Strongly formal (6)`    = ci_by(filter(style_diff, pref_formality == 6)),
+  `All respondents`        = ci_by(style_diff),
+  .id = "group") |>
+  mutate(across(c(mean_formal, mean_informal, diff, ci_lo, ci_hi), \(x) round(x, 3)),
+         p = signif(p, 3))
+
+style_diff_ci
+
+# Counts at each point of the formality item, to judge whether the extremes are large enough to show
+count(style_diff, pref_formality)
+```
+
 # No clear demographic splits on style
 
 Each respondent's formal-minus-informal difference is regressed on each demographic variable to test whether any demographic predicts who rates formal messages higher.

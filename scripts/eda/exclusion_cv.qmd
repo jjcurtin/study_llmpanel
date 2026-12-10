@@ -1,0 +1,267 @@
+---
+title: "Preregistered check: choosing exclusion criteria by cross-validation"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+The preregistration proposed choosing post-collection exclusion criteria by
+cross-validation: fit the **baseline model** (message tone × style) under exclusion rules
+that differ, with simple 5-fold cross-validation, and keep the rule whose baseline model
+predicts held-out ratings best (lowest MAE). It named location checks (grocery store and
+IP distance from the stated city, with thresholds) as examples. The criteria actually
+used were chosen by the known-groups approach in `eda/4_suspicion_index.qmd`. This
+script runs the registered check after the fact.
+
+**It does not modify any data file.** The 510 delivered responses with their flags no
+longer exist on disk, because `4_suspicion_index.qmd` overwrites `panel.csv` with the
+final 424. This script rebuilds them in memory by running the cleaning scripts
+(`mak/2_clean_panel.qmd`, `mak/3b_cln_gps.qmd` and `eda/4_suspicion_index.qmd` up to its
+final filter) with every read and write of `panel.csv` redirected to a temporary file.
+`3a_get_gps.qmd` is not rerun (it calls the Google API); its saved output, `gps_info.csv`,
+is used as in the original pipeline.
+
+Two ways of scoring are reported:
+
+1.  **As registered.** Each rule is cross-validated on its own retained respondents. This
+    has a known weakness: removing respondents whose ratings are hard to predict (for
+    example, straight-liners who rated everything 7) lowers held-out MAE whether or not
+    they were invalid, so it tends to reward any exclusion of extreme raters.
+2.  **Common test set.** Every rule is scored on the same held-out respondents: those
+    retained under every rule. Each rule's model is trained on its own retained
+    respondents outside the test fold. This asks the question the registration intends:
+    does including a group of respondents help or hurt predictions for respondents
+    everyone agrees are valid?
+
+# Setup
+```{r}
+library(tidyverse)
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+
+n_repeats <- 20
+n_folds <- 5
+seed <- 102030
+
+path_processed <- format_path("llmpanel/data_processed")
+panel_path <- normalizePath(here::here(path_processed, "panel.csv"), mustWork = FALSE)
+```
+
+# Rebuild the 510 delivered responses in memory
+
+`read_csv()` and `write_csv()` are shadowed in the global environment so that any read
+or write of the real `panel.csv` goes to a temporary file instead. Everything else
+passes through to readr unchanged.
+```{r}
+#| label: rebuild
+#| output: false
+temp_panel <- tempfile(fileext = ".csv")
+redirect <- \(file) {
+  f <- if (is.character(file)) normalizePath(file, mustWork = FALSE) else ""
+  if (identical(f, panel_path)) temp_panel else file
+}
+write_csv <- function(x, file, ...) readr::write_csv(x, redirect(file), ...)
+read_csv <- function(file, ...) readr::read_csv(redirect(file), ...)
+
+run_script <- function(qmd, stop_at = NULL) {
+  # purl() in a separate R process: called inside this document's own render it
+  # shares knitr's chunk-label state and fails with "Duplicate chunk label"
+  r <- callr::r(\(input, output) knitr::purl(input, output = output,
+                                             documentation = 0, quiet = TRUE),
+                args = list(input = here::here("scripts", qmd),
+                            output = tempfile(fileext = ".R")))
+  code <- readLines(r)
+  if (!is.null(stop_at)) {
+    cut <- grep(stop_at, code, fixed = TRUE)[1]
+    stopifnot(!is.na(cut))
+    code <- code[seq_len(cut - 1)]
+  }
+  eval(parse(text = code), envir = globalenv())
+}
+
+run_script("mak/2_clean_panel.qmd")
+stopifnot(file.exists(temp_panel))
+run_script("mak/3b_cln_gps.qmd")
+run_script("eda/4_suspicion_index.qmd",
+           stop_at = "panel <- p_eligible |> filter(suspicion_index <=1)")
+
+# The real panel.csv is untouched
+stopifnot(file.exists(panel_path))
+rm(write_csv, read_csv)
+```
+
+```{r}
+#| label: delivered
+components <- c("ip_sus", "tone_sus", "duration_sus", "captcha_sus", "audit_sus",
+                "gps_sus", "grocery_sus")
+
+delivered <- panel |>
+  filter(!is.na(gps_diff)) |>
+  mutate(across(all_of(components), \(x) coalesce(as.logical(x), FALSE)),
+         hard = !is.na(flag),
+         dupe = coalesce(grepl("_dupe", flag, fixed = TRUE), FALSE),
+         gps_km = gps_diff / 1000)
+
+c(delivered = nrow(delivered),
+  hard_excluded = sum(delivered$hard),
+  duplicates = sum(delivered$dupe),
+  eligible = sum(!delivered$hard),
+  final = sum(!delivered$hard & delivered$suspicion_index <= 1))
+count(delivered, flag)
+stopifnot(nrow(delivered) == 510, sum(!delivered$hard) == 456,
+          sum(!delivered$hard & delivered$suspicion_index <= 1) == 424)
+```
+
+# Ratings
+
+One row per respondent and rated message (attention items excluded).
+```{r}
+#| label: ratings
+to_num <- function(x) {
+  k <- str_remove_all(str_to_lower(as.character(x)), "[^a-z]")
+  case_when(k == "stronglydisagree" ~ 1, k == "disagree" ~ 2, k == "somewhatdisagree" ~ 3,
+            str_detect(k, "neither|neutral") ~ 4, k == "somewhatagree" ~ 5, k == "agree" ~ 6,
+            k == "stronglyagree" ~ 7)
+}
+
+ratings <- delivered |>
+  select(response_id, matches("^x[1-4]_(hi|hd|li)_\\d+_[fi][lsavn]_1$")) |>
+  pivot_longer(-response_id, names_to = "item", values_to = "raw") |>
+  filter(!is.na(raw), raw != "") |>
+  mutate(y = to_num(raw),
+         code = str_match(item, "_([fi][lsavn])_1$")[, 2],
+         style = str_sub(code, 1, 1),
+         tone = str_sub(code, 2, 2))
+
+count(ratings, raw, y)
+stopifnot(!anyNA(ratings$y))
+ratings |> count(response_id) |> count(n, name = "respondents")
+```
+
+# Exclusion rules
+
+Each rule is a set of retained respondents. The hard exclusions and the suspicion-index
+rule are the ones used; the others are alternatives the registration's approach could
+have chosen among, including the location thresholds it named.
+```{r}
+#| label: rules
+d <- delivered
+rules <- list(
+  "None (all 510 delivered)"                 = rep(TRUE, nrow(d)),
+  "Duplicates only"                          = !d$dupe,
+  "Hard exclusions (used; 456)"              = !d$hard,
+  "Hard + index >= 2 (used; 424)"            = !d$hard & d$suspicion_index <= 1,
+  "Hard + index >= 1 (strict)"               = !d$hard & d$suspicion_index == 0,
+  "Hard + IP-city distance > 50 km"          = !d$hard & d$gps_km <= 50,
+  "Hard + IP-city distance > 100 km"         = !d$hard & d$gps_km <= 100,
+  "Hard + IP-city distance > 250 km"         = !d$hard & d$gps_km <= 250,
+  "Hard + IP-city distance > 500 km"         = !d$hard & d$gps_km <= 500,
+  "Hard + grocery anomaly"                   = !d$hard & !d$grocery_sus) |>
+  c(map(set_names(components, str_c("Hard + ", components, " only")),
+        \(cmp) !d$hard & !d[[cmp]]))
+
+rule_ids <- map(rules, \(keep) d$response_id[coalesce(keep, FALSE)])
+tibble(rule = names(rule_ids), n = map_int(rule_ids, length)) |> print(n = Inf)
+
+core <- reduce(rule_ids, intersect)
+length(core)
+```
+
+# Cross-validation of the baseline model
+
+The baseline model is tone × style. Fitted by least squares, its prediction for a
+message is the training mean of that tone × style cell, so it is computed directly.
+Folds are grouped by respondent and repeated `r n_repeats` times.
+```{r}
+#| label: cv
+cell_means <- \(train) train |> summarise(pred = mean(y), .by = c(tone, style))
+mae_on <- \(train, test) test |>
+  left_join(cell_means(train), by = c("tone", "style")) |>
+  summarise(mae = mean(abs(y - pred))) |> pull(mae)
+
+fold_ids <- \(ids, r) {
+  withr::with_seed(seed + r, split(sample(ids), rep_len(seq_len(n_folds), length(ids))))
+}
+
+cv <- map(seq_len(n_repeats), \(r) {
+  core_folds <- fold_ids(core, r)
+  imap(rule_ids, \(ids, rule) {
+    own_folds <- fold_ids(ids, r)
+    tibble(
+      rule = rule, rep = r, fold = seq_len(n_folds),
+      registered = map_dbl(own_folds, \(te) mae_on(filter(ratings, response_id %in% ids,
+                                                          !response_id %in% te),
+                                                   filter(ratings, response_id %in% te))),
+      common = map_dbl(core_folds, \(te) mae_on(filter(ratings, response_id %in% ids,
+                                                       !response_id %in% te),
+                                                filter(ratings, response_id %in% te))))
+  }) |> list_rbind()
+}) |> list_rbind()
+```
+
+# Results
+
+Mean held-out MAE for each rule, and its difference from the rule actually used
+(hard exclusions + index of 2 or more). The interval is ±2 standard errors of the mean
+over repeats (fold results within a repeat are averaged first).
+```{r}
+#| label: results
+used <- "Hard + index >= 2 (used; 424)"
+
+summarise_cv <- function(score) {
+  by_rep <- cv |>
+    summarise(mae = mean(.data[[score]]), .by = c(rule, rep))
+  by_rep |>
+    left_join(filter(by_rep, rule == used) |> select(rep, used_mae = mae), by = "rep") |>
+    mutate(diff = mae - used_mae) |>
+    summarise(n = length(rule_ids[[first(rule)]]),
+              mae = mean(mae),
+              diff_vs_used = mean(diff),
+              lo = mean(diff) - 2 * sd(diff) / sqrt(n()),
+              hi = mean(diff) + 2 * sd(diff) / sqrt(n()),
+              .by = rule) |>
+    arrange(mae) |>
+    mutate(across(c(mae, diff_vs_used, lo, hi), \(x) round(x, 4)))
+}
+
+cat("As registered (each rule scored on its own retained respondents)\n")
+summarise_cv("registered") |> print(n = Inf, width = Inf)
+
+cat("\nCommon test set (every rule scored on the", length(core),
+    "respondents retained under all rules)\n")
+summarise_cv("common") |> print(n = Inf, width = Inf)
+```
+
+Who each rule removes, beyond the hard exclusions, and how they rated: the registered
+score falls when a rule removes respondents far from the cell means.
+```{r}
+#| label: removed
+person_mean <- ratings |> summarise(mean = mean(y), sd = sd(y), .by = response_id)
+imap(rule_ids, \(ids, rule) {
+  removed <- setdiff(d$response_id[!d$hard], ids)
+  person_mean |>
+    filter(response_id %in% removed) |>
+    summarise(rule = rule, n_removed_beyond_hard = n(), mean_rating = mean(mean),
+              mean_sd = mean(sd))
+}) |>
+  list_rbind() |>
+  filter(n_removed_beyond_hard > 0) |>
+  mutate(across(where(is.double), \(x) round(x, 2)))
+
+person_mean |>
+  filter(response_id %in% d$response_id[!d$hard]) |>
+  summarise(eligible_mean_rating = mean(mean), eligible_mean_sd = mean(sd))
+```
+
+# Result notes
+
+To be recorded after rendering.

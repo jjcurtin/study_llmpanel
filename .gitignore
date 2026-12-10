@@ -21,6 +21,9 @@ TODO
 _site/
 **/*.quarto_ipynb
 
+# figure PNGs written by scripts/figures.qmd
+scripts/figures/
+
 # data files
 *.csv
 *.tsv

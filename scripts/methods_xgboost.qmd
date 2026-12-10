@@ -1,0 +1,305 @@
+---
+title: "XGBoost as an Assignment Method: Comparison With Model Order"
+format:
+  html:
+    page-layout: full
+    self-contained: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+## Code Status
+
+Created 2026-12-08. Rendered on the real data on 2026-12-08 with no errors. It fits xgboost, GLMnet and the
+mixed model in each of 30 training folds for two style settings (about 300 fits), so
+expect 10 to 30 minutes. Requires the `xgboost` package.
+
+`xgboost_order()` is defined in this script. If it is kept, move it into
+`functions_assignment.R` next to `glmnet_order()`.
+
+## Purpose
+
+Batches v14 and v15 (`scripts/ana/ana_model_v14.qmd`, `ana_model_v15.qmd`) tuned xgboost
+as a rating-prediction model. The best configuration (v15: 300 trees, learn rate 0.03,
+tree depth 3, mtry 3) reached R² 0.167 and MAE 0.988 in the inner folds, below the v12
+glmnet (R² 0.182, MAE 0.977). Prediction accuracy is not the same as assignment, so this
+script asks the question the report cares about: **used to choose each person's tones,
+does xgboost do better than the recommended model order method?**
+
+It follows `methods_candidates.qmd` Section 17, which did the same for GLMnet:
+
+-   **XGBoost order**: refitted in each training fold with the v15 best
+    hyperparameters (fixed, not re-tuned: the v15 surface is flat at the top, so
+    re-tuning per fold would mostly add noise and hours). Features are the same design
+    as `glmnet_order()`: tone (× style when styles are pooled), demographics with their
+    tone (and style) interactions, all five preference scores with every preference ×
+    tone interaction, and formality preference (× style). Each held-out person's rating
+    of every tone in an informal message is predicted, and the top three tones get
+    50/30/20 in strict order. Trees give no standard errors, so there are no tiers.
+-   **XGBoost order, no demographics**: the same without the demographic block.
+-   **GLMnet order** (with and without demographics): as in Section 17, for reference.
+-   **Model order**: the recommended method (50/30/20 with tiers).
+-   **Model order, no tiers**: the mixed model with a strict predicted order, which
+    separates the model from the tiers. "XGBoost minus model order, no tiers" asks which
+    model orders tones better; "model order minus model order, no tiers" asks what the
+    tiers add.
+-   **Fixed top three** and the **even split** (the baseline for gains).
+
+Folds and seed match `finalist_methods.qmd`, so the model order, fixed and even-split
+values match Table 19 of the report.
+
+Two differences from the CHTC batches: education enters as the ordinal score
+(`dem_edu`, as in `glmnet_order()`) rather than the collapsed coding the v15 winner used
+(the two codings tied in v15), and mtry is passed to xgboost as a column-sampling
+fraction (`colsample_bynode` = 3 / number of predictors), which is how tidymodels
+translates it.
+
+## Setup
+
+```{r}
+#| label: Setup
+options(conflicts.policy = "depends.ok")
+library(tidyverse)
+
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+source(here::here("scripts", "functions_llmpanel.R"))
+source(here::here("scripts", "functions_assignment.R"))
+
+stopifnot("Install the xgboost package to render this script" =
+            requireNamespace("xgboost", quietly = TRUE))
+packageVersion("xgboost")
+
+path_processed <- format_path("llmpanel/data_processed")
+raw_panel <- read_csv(here::here(path_processed, "panel.csv"), show_col_types = FALSE)
+panel_long <- format_eda(raw_panel, long = TRUE)
+
+cv_repeats <- 6
+cv_folds <- 5
+n_boot <- 2000
+harm_threshold <- 0.25
+
+# Best xgboost configuration from ana_model_v15.qmd
+xgb_hp <- list(trees = 300, learn_rate = 0.03, tree_depth = 3, mtry = 3)
+
+set.seed(102030)
+```
+
+```{r}
+#| label: Data
+prefs <- prep_preferences(panel_long)
+ids <- prefs$ids
+n <- prefs$n
+P <- prefs$P
+
+style_data <- list("Pooled styles" = prep_style("both"),
+                   "Informal only" = prep_style("informal"))
+model_data <- list("Pooled styles" = prep_model_data("both"),
+                   "Informal only" = prep_model_data("informal"))
+```
+
+# XGBoost Order
+
+The same design matrix as `glmnet_order()` in `functions_assignment.R`, fitted with
+xgboost at the v15 hyperparameters. Each fold's fit is cached, and each fit uses its
+own seed (derived from the training rows) so results do not depend on the order in
+which folds are run.
+
+```{r}
+#| label: xgboost_order
+xgb_cache <- new.env()
+
+xgboost_order <- function(slot_w, data, demographics = TRUE, hp = xgb_hp) {
+  force(slot_w); force(data); force(demographics); force(hp)
+  n_keep <- length(slot_w)
+  slot_w <- c(slot_w, numeric(length(tone_levels) - length(slot_w)))
+  pref_terms <- paste0("pref_", tone_levels)
+  dem_terms <- c("dem_age", "dem_sex", "dem_orientation", "dem_ethnicity",
+                 "dem_minority", "dem_edu", "dem_income_10k")
+  both_styles <- n_distinct(data$style) > 1
+  dem_block <- paste0("(", paste(dem_terms, collapse = " + "), ")")
+  pref_block <- paste0("(", paste(pref_terms, collapse = " + "), ")")
+  dem_part <- if (!demographics) "" else if (both_styles) {
+    paste0(" + ", dem_block, " + ", dem_block, ":tone + ", dem_block, ":style")
+  } else {
+    paste0(" + ", dem_block, " + ", dem_block, ":tone")
+  }
+  rhs <- if (both_styles) {
+    paste0("tone * style", dem_part, " + ", pref_block, " + pref_formality + ",
+           pref_block, ":tone + pref_formality:style")
+  } else {
+    paste0("tone", dem_part, " + ", pref_block, " + pref_formality + ", pref_block, ":tone")
+  }
+  form <- as.formula(paste("~", rhs))
+  person <- data |>
+    distinct(subid, across(all_of(c(dem_terms, pref_terms, "pref_formality"))))
+  person <- person[match(ids, person$subid), ]
+  stopifnot(identical(person$subid, ids))
+  model_key <- paste("xgb", both_styles, nrow(data), demographics, sep = "_")
+
+  function(top, rows, train) {
+    key <- paste(model_key, length(train), sum(as.numeric(train)), sum(as.numeric(train)^2))
+    if (is.null(xgb_cache[[key]])) {
+      dtrain <- filter(data, subid %in% ids[train])
+      x <- model.matrix(form, dtrain)[, -1, drop = FALSE]
+      params <- list(objective = "reg:squarederror", eta = hp$learn_rate,
+                     max_depth = hp$tree_depth,
+                     colsample_bynode = min(1, hp$mtry / ncol(x)), nthread = 1)
+      fit <- withr::with_seed(sum(as.numeric(train)^2) %% 1e7, {
+        xgboost::xgb.train(params = params,
+                           data = xgboost::xgb.DMatrix(x, label = dtrain$rating_num),
+                           nrounds = hp$trees, verbose = 0)
+      })
+      xgb_cache[[key]] <- list(fit = fit, cols = colnames(x))
+    }
+    g <- xgb_cache[[key]]
+    nd <- person[rep(rows, each = length(tone_levels)), ] |>
+      mutate(tone = factor(rep(tone_levels, length(rows)), levels = tone_levels),
+             style = factor("informal", levels = levels(data$style)))
+    newx <- model.matrix(form, nd)[, -1, drop = FALSE][, g$cols, drop = FALSE]
+    pred <- matrix(predict(g$fit, xgboost::xgb.DMatrix(newx)),
+                   ncol = length(tone_levels), byrow = TRUE)
+    t(apply(pred, 1, \(p) {
+      ord <- order(-p)
+      w <- numeric(length(tone_levels))
+      w[ord[seq_len(n_keep)]] <- slot_w[seq_len(n_keep)]
+      set_names(w, tone_levels)
+    }))
+  }
+}
+```
+
+# Methods
+
+```{r}
+#| label: Methods
+make_methods <- function(md) {
+  list(
+    "Even split"                    = fixed(rep(1 / 5, 5)),
+    "Fixed top three"               = fixed(c(.50, .30, .20)),
+    "Model order"                   = model_order(c(.50, .30, .20), md),
+    "Model order, no tiers"         = model_order(c(.50, .30, .20), md, tiers = FALSE),
+    "GLMnet order"                  = glmnet_order(c(.50, .30, .20), md),
+    "GLMnet order, no demographics" = glmnet_order(c(.50, .30, .20), md, demographics = FALSE),
+    "XGBoost order"                 = xgboost_order(c(.50, .30, .20), md),
+    "XGBoost order, no demographics" = xgboost_order(c(.50, .30, .20), md, demographics = FALSE))
+}
+methods_by_style <- map(model_data, make_methods)
+baseline <- "Even split"
+```
+
+# Held-Out Scores
+
+```{r}
+#| label: Evaluate
+# The first random draw after the seed, as in finalist_methods.qmd
+folds <- make_respondent_folds(n, cv_folds, cv_repeats)
+
+evaluated <- imap(style_data, \(s, style_nm) {
+  c(evaluate_methods(methods_by_style[[style_nm]], s$M, folds, cv_repeats),
+    list(sd_resid = s$sd_resid, n_per_tone = s$n_per_tone))
+})
+
+# Gain over the even split and the noise-corrected shares worse off, as metrics_vs_even()
+# in finalist_methods.qmd
+metrics_vs_even <- function(e, nm) {
+  g <- e$values[, nm] - e$values[, baseline]
+  W_diff <- e$weights[[nm]] - e$weights[[baseline]]
+  noise_var <- e$sd_resid^2 / e$n_per_tone * rowSums(W_diff^2)
+  true_sd <- sqrt(max(var(g) - mean(noise_var), 0))
+  tibble(held_out_mean = mean(e$values[, nm]),
+         gain = mean(g),
+         sd_gain = true_sd,
+         pct_worse = if (true_sd == 0) NA_real_ else pnorm(0, mean(g), true_sd),
+         pct_clearly = if (true_sd == 0) NA_real_ else pnorm(-harm_threshold, mean(g), true_sd),
+         pct_worse_raw = if (nm == baseline) NA_real_ else mean(g < 0))
+}
+
+results <- imap(evaluated, \(e, style_nm) {
+  map(set_names(names(methods_by_style[[style_nm]])), \(nm) metrics_vs_even(e, nm)) |>
+    list_rbind(names_to = "method") |>
+    mutate(styles = style_nm, .before = 1)
+}) |> list_rbind()
+
+results |>
+  arrange(styles, desc(held_out_mean)) |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+## Paired comparisons
+
+Each row is `a` minus `b`, with a 95% respondent bootstrap interval (not adjusted for
+multiple comparisons). `pct_changed` is the share of respondents whose held-out rotation
+differs between the two methods.
+
+```{r}
+#| label: Paired
+comparisons <- list(
+  c("XGBoost order", "Model order"),
+  c("XGBoost order", "Model order, no tiers"),
+  c("XGBoost order", "GLMnet order"),
+  c("XGBoost order", "XGBoost order, no demographics"),
+  c("XGBoost order, no demographics", "Model order"),
+  c("XGBoost order", "Fixed top three"),
+  c("GLMnet order", "Model order"),
+  c("Model order", "Model order, no tiers"),
+  c("Model order", "Fixed top three"))
+
+paired <- withr::with_seed(102030, imap(evaluated, \(e, style_nm) {
+  boot_idx <- map(seq_len(n_boot), \(i) sample(n, replace = TRUE))
+  map(comparisons, \(pr) {
+    d <- e$values[, pr[1]] - e$values[, pr[2]]
+    boot_d <- map_dbl(boot_idx, \(idx) mean(d[idx]))
+    changed <- rowSums(abs(e$weights[[pr[1]]] - e$weights[[pr[2]]])) > 1e-9
+    tibble(styles = style_nm, a = pr[1], b = pr[2], diff = mean(d),
+           ci_low = quantile(boot_d, .025), ci_high = quantile(boot_d, .975),
+           dz = mean(d) / sd(d), pct_changed = mean(changed))
+  }) |> list_rbind()
+}) |> list_rbind())
+
+paired |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  print(n = Inf, width = Inf)
+```
+
+```{r}
+#| label: Paired Plot
+#| fig-width: 10
+#| fig-height: 6
+paired |>
+  mutate(pair = fct_rev(fct_inorder(paste(a, "-", b)))) |>
+  ggplot(aes(x = diff, y = pair)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = ci_low, xmax = ci_high)) +
+  facet_wrap(~styles) +
+  labs(x = "Difference in held-out mean rating (95% bootstrap interval)", y = NULL)
+```
+
+## What XGBoost assigns
+
+Tone shares across all held-out rotations (averaged over the six repeats), for model
+order and the xgboost versions, informal messages. A method that puts nearly everyone on
+the same three tones behaves like a fixed rotation.
+
+```{r}
+#| label: Tone Shares
+e <- evaluated[["Informal only"]]
+map(c("Model order", "XGBoost order", "XGBoost order, no demographics", "GLMnet order"),
+    \(nm) as_tibble(t(colMeans(e$weights[[nm]]))) |> mutate(method = nm, .before = 1)) |>
+  list_rbind() |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+# Summary for the Report
+
+Fill in after rendering:
+
+-   XGBoost order, informal: held-out mean ___ (model order 5.46); difference ___
+    [___, ___].
+-   XGBoost order, pooled: ___ (model order 5.39); difference ___ [___, ___].
+-   Against model order without tiers: ___ (which model orders tones better).
+-   Demographics in xgboost: ___ (with minus without).

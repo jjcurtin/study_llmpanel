@@ -1,0 +1,212 @@
+---
+title: "models: random forest (v16) vs xgboost2 (v15) and glmnet (v12)"
+author: "Andrew K. Sanford"
+date: "`r lubridate::today()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+params:
+  version: "v16"
+  xgboost_version: "v15"
+  glmnet_version: "v12"
+editor_options:
+  chunk_output_type: console
+---
+
+# Purpose
+
+Batch v16 (`_chtc/training_controls_panel_random_forest.R`) trains a random forest
+(ranger), the second algorithm named in the preregistration, on the same features, data,
+seed (102030) and nested CV (2 x 5 inner, 6 x 5 outer, grouped by `subid`) as v12 (glmnet)
+and v15 (xgboost2). The grid is mtry (`hp1`) 2 to 10 predictors and min_n (`hp2`) 20 to
+350, with trees (`hp3`) fixed at 500: 36 configurations per feature set, 72 in all.
+
+As in `ana_model_v12.qmd` and `ana_model_v15.qmd`, every score is an inner-fold validation
+score averaged over all 300 inner folds (30 outer splits x 10 inner folds). The outer test
+folds are not scored in these batches. This script does not fit a final model.
+
+# Set up environment
+```{r}
+library(tidyverse)
+
+theme_set(theme_classic())
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
+
+path_batch <- function(version) format_path(str_c("llmpanel/chtc/train_", version))
+
+read_batch <- function(version) {
+  read_csv(here::here(path_batch(version), "output",
+                      str_c("batch_results_", version, ".csv")),
+           show_col_types = FALSE) |>
+    arrange(config_num, outer_split_num, inner_split_num)
+}
+# Mean validation scores per configuration
+by_config <- function(folds) {
+  folds |>
+    summarise(rsq = mean(rsq), mae = mean(mae), rmse = mean(rmse), n = n(),
+              .by = c(feature_set, hp1, hp2, hp3))
+}
+```
+
+# Batch check
+
+Expect 72 configurations x 30 outer x 10 inner = 21,600 rows, each configuration with
+300 rows, and no missing scores.
+```{r}
+#| label: batch-check
+folds <- read_batch(params$version) |>
+  glimpse()
+
+c(rows = nrow(folds), configs = n_distinct(folds$config_num),
+  na_rsq = sum(is.na(folds$rsq)), na_mae = sum(is.na(folds$mae)))
+folds |>
+  count(feature_set, hp1, hp2, hp3) |>
+  count(n, name = "configs_with_n_rows")
+map(c("feature_set", "hp1", "hp2", "hp3", "outer_split_num", "inner_split_num"),
+    \(v) table(folds[[v]])) |>
+  set_names(c("feature_set", "hp1", "hp2", "hp3", "outer_split_num", "inner_split_num"))
+```
+
+# Best config
+```{r}
+#| label: best-config
+configs <- by_config(folds)
+
+configs |>
+  arrange(desc(rsq)) |>
+  print(n = 20)
+
+# Best by MAE, for comparison
+configs |>
+  arrange(mae) |>
+  print(n = 5)
+
+best <- configs |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "random_forest")
+best
+```
+
+## Does the grid bracket the optimum?
+
+The best R² at each value of each hyperparameter (and feature set), across the other
+settings. A best value at the end of a grid means the optimum may lie beyond it.
+```{r}
+#| label: grid-edges
+map(c("hp1", "hp2", "feature_set"), \(h) {
+  configs |>
+    summarise(best_rsq = max(rsq), best_mae = min(mae), .by = all_of(h)) |>
+    arrange(.data[[h]])
+}) |>
+  set_names(c("mtry (hp1)", "min_n (hp2)", "feature_set"))
+```
+
+R² for every mtry and min_n pair (best of the two feature sets).
+```{r}
+#| label: surface
+configs |>
+  summarise(rsq = max(rsq), .by = c(hp1, hp2)) |>
+  arrange(hp2) |>
+  pivot_wider(names_from = hp2, names_prefix = "min_n_", values_from = rsq) |>
+  arrange(hp1) |>
+  rename(mtry = hp1) |>
+  mutate(across(-mtry, \(x) round(x, 4)))
+
+configs |>
+  ggplot(aes(x = hp2, y = rsq, color = factor(hp1))) +
+  geom_line() +
+  geom_point(size = 0.8) +
+  facet_wrap(~feature_set) +
+  scale_x_log10() +
+  labs(x = "min_n (log scale)", y = "Mean validation R²", color = "mtry")
+```
+
+## Selection stability
+
+The configuration that would be chosen within each outer split, from that split's 10
+inner folds.
+```{r}
+#| label: selection-stability
+folds |>
+  summarise(rsq = mean(rsq), .by = c(outer_split_num, feature_set, hp1, hp2, hp3)) |>
+  slice_max(rsq, n = 1, by = outer_split_num, with_ties = FALSE) |>
+  count(feature_set, hp1, hp2, hp3, sort = TRUE)
+
+# How flat is the top of the surface?
+configs |>
+  summarise(n_configs = n(),
+            n_within_0.001 = sum(rsq >= max(rsq) - 0.001),
+            n_within_0.005 = sum(rsq >= max(rsq) - 0.005))
+```
+
+# Comparison with v15 xgboost2 and the v12 glmnet
+
+The best v15 configuration is its top mean R², and the best v12 configuration is chosen
+as in `ana_model_v12.qmd` (best mean R² with `hp1 <= .1`). All three batches use seed
+102030, grouped nested CV and the same panel, so they share validation folds and can be
+paired fold by fold. The folds overlap in training data and share participants, so the
+spread is descriptive and not a formal test.
+```{r}
+#| label: compare
+folds_v15 <- read_batch(params$xgboost_version)
+folds_v12 <- read_batch(params$glmnet_version)
+
+best_v15 <- by_config(folds_v15) |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "xgboost2")
+best_v12 <- by_config(folds_v12) |>
+  filter(hp1 <= .1) |>
+  slice_max(rsq, n = 1, with_ties = FALSE) |>
+  mutate(algorithm = "glmnet")
+
+bind_rows(set_names(list(best, best_v15, best_v12),
+                    c(params$version, params$xgboost_version, params$glmnet_version)),
+          .id = "version") |>
+  select(version, algorithm, feature_set, hp1, hp2, hp3, rsq, mae, rmse, n)
+
+best_folds <- function(f, b) {
+  f |>
+    semi_join(b, by = c("feature_set", "hp1", "hp2")) |>
+    filter(if (is.na(b$hp3)) TRUE else hp3 == b$hp3) |>
+    select(outer_split_num, inner_split_num, rsq, mae)
+}
+
+# diff_rsq > 0 and diff_mae < 0 favor v16
+compare_paired <- function(folds_other, best_other) {
+  paired <- inner_join(best_folds(folds, best), best_folds(folds_other, best_other),
+                       by = c("outer_split_num", "inner_split_num"),
+                       suffix = c("_v16", "_other")) |>
+    mutate(diff_rsq = rsq_v16 - rsq_other, diff_mae = mae_v16 - mae_other)
+  stopifnot(nrow(paired) == 300)
+
+  fold_level <- paired |>
+    summarise(n = n(),
+              sd_diff_rsq = sd(diff_rsq),
+              prop_v16_better_rsq = mean(diff_rsq > 0),
+              prop_v16_better_mae = mean(diff_mae < 0),
+              mean_diff_rsq = mean(diff_rsq),
+              mean_diff_mae = mean(diff_mae))
+  # The same at the outer-split level (10 inner folds averaged within each outer split)
+  outer_level <- paired |>
+    summarise(diff_rsq = mean(diff_rsq), diff_mae = mean(diff_mae),
+              .by = outer_split_num) |>
+    summarise(n = n(),
+              sd_diff_rsq = sd(diff_rsq),
+              prop_v16_better_rsq = mean(diff_rsq > 0),
+              prop_v16_better_mae = mean(diff_mae < 0),
+              mean_diff_rsq = mean(diff_rsq),
+              mean_diff_mae = mean(diff_mae))
+  bind_rows(inner_folds = fold_level, outer_splits = outer_level, .id = "level")
+}
+
+bind_rows(
+  vs_v15_xgboost2 = compare_paired(folds_v15, best_v15),
+  vs_v12_glmnet = compare_paired(folds_v12, best_v12),
+  .id = "comparison")
+```
+
+# Results
+
+To be recorded after rendering.
