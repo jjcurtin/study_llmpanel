@@ -14,6 +14,9 @@ TODO
 *.pyc
 .positai
 
+# local tooling config
+.claude/
+
 # rendered output (Quarto)
 *.html
 *_files/

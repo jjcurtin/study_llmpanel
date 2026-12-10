@@ -511,24 +511,9 @@ panel_clean |> filter(response_id %in% bad_completes) |>
 * Qualtrics has still not filtered out all captcha fails and duplicate reponses. We need to regularly send them these response_ID_ids to be removed.
 
 Ask them to remove:
-* 2026_0227: R_REDACTED, captcha = .4
-
-* 2026-0302:
-Low Captcha:
-R_REDACTED 2026-03-01 14:04:43 0.20000000298023224 NA                    
-R_REDACTED 2026-03-01 17:10:05 0.20000000298023224 NA                    
-R_REDACTED 2026-03-01 18:38:42 0.20000000298023224 NA                    
-R_REDACTED 2026-03-01 11:26:53 0.4000000059604645  NA                    
-R_REDACTED 2026-03-01 18:34:47 0.4000000059604645  NA                    
-R_REDACTED 2026-03-01 19:09:24 0.4000000059604645  NA                    
-
-Duplicates:
-R_REDACTED 2026-03-01 18:34:28 0.5                 true                  
-R_REDACTED 2026-03-01 00:24:11 0.6000000238418579  true                  
-R_REDACTED 2026-03-01 16:50:25 0.800000011920929   true                  
-R_REDACTED 2026-03-01 14:12:07 1                   true                  
-R_REDACTED 2026-03-01 17:08:18 1                   true                  
-R_REDACTED 2026-03-01 22:52:46 1                   true    
+[Response IDs, completion times and reCAPTCHA scores removed 2026-12-10:
+participant-level data. One response from 2026-02-27, and on 2026-03-02 six with low
+reCAPTCHA scores and six flagged as duplicates.]
 
 ### Location checks
 
@@ -626,9 +611,8 @@ panel_clean |> filter(response_id == "R_REDACTED") |> glimpse()
 
 ```
 
-* [Note on individual respondents' locations removed: participant-level data.]
-* [Note on individual respondents' locations removed: participant-level data.]
-* [Note on individual respondents' locations removed: participant-level data.]
+* [Notes on individual respondents' reported and detected locations removed
+  2026-12-10: participant-level data.]
 * The others mostly seem reasonable - their actual location shows up in a major city near their reported location.
 
 
