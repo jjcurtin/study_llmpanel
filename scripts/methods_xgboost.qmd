@@ -296,10 +296,25 @@ map(c("Model order", "XGBoost order", "XGBoost order, no demographics", "GLMnet 
 
 # Summary for the Report
 
-Fill in after rendering:
+Recorded 2026-12-10, from the render of 2026-12-08. Differences are a minus b with 95%
+respondent bootstrap intervals.
 
--   XGBoost order, informal: held-out mean ___ (model order 5.46); difference ___
-    [___, ___].
--   XGBoost order, pooled: ___ (model order 5.39); difference ___ [___, ___].
--   Against model order without tiers: ___ (which model orders tones better).
--   Demographics in xgboost: ___ (with minus without).
+-   **XGBoost order, informal**: held-out mean 5.42 (model order 5.46); difference
+    −0.031 [−0.048, −0.013]. An estimated 22.6% are worse off than under the even
+    split (model order 19.2%).
+-   **XGBoost order, pooled**: 5.36 (model order 5.39); difference −0.027 [−0.042,
+    −0.012].
+-   **Against model order without tiers**: −0.031 [−0.049, −0.013] informal, −0.029
+    [−0.045, −0.014] pooled. The mixed model orders tones better than xgboost does. The
+    tiers themselves change little (model order minus model order without tiers:
+    −0.001 informal, −0.002 pooled).
+-   **Demographics in xgboost** (with minus without): −0.004 [−0.014, 0.006] informal,
+    −0.002 [−0.010, 0.007] pooled. They do not help, as with GLMnet.
+-   **Against the fixed top three**: +0.010 [−0.003, 0.023] informal, +0.005 [−0.007,
+    0.016] pooled, so xgboost is not clearly better than giving everyone the same three
+    tones. It nearly drops norms (2.4% of informal messages, against 9.7% under model
+    order) and puts most people on value affirmation, self-efficacy and legitimizing.
+-   **GLMnet order** is closer to model order: −0.012 [−0.028, 0.004] informal, −0.005
+    [−0.017, 0.007] pooled.
+-   **Conclusion**: xgboost order is no improvement on model order, so
+    `xgboost_order()` does not need to move into `functions_assignment.R`.

@@ -209,4 +209,27 @@ bind_rows(
 
 # Results
 
-To be recorded after rendering.
+Recorded 2026-12-10, from the batch pulled down and rendered on 2026-12-10.
+
+-   **The batch is complete**: 21,600 rows, 300 per configuration, no missing scores.
+-   **Best random forest**: edu_collapsed, mtry 5, min_n 350, 500 trees: R² 0.167, MAE
+    0.998. The best by MAE is mtry 7, min_n 120 (MAE 0.991, R² 0.164).
+-   **It ties the v15 xgboost2 on R²** (mean difference −0.0005; higher R² on 47% of
+    the 300 paired folds and 14 of the 30 outer splits) **but has higher MAE** (by
+    0.010; lower MAE on 12% of folds and on none of the outer splits).
+-   **It loses to the v12 glmnet** (R² 0.182, MAE 0.977) by 0.015 in R² and 0.021 in
+    MAE. The random forest is better on 19% of the 300 paired folds by R² (8% by MAE),
+    and on none of the 30 outer splits.
+-   **The grid brackets mtry but not quite min_n.** mtry peaks inside the grid at 5
+    (best R² 0.160 at 2, 0.163 at 10). min_n is best at the top of its grid (350), but
+    the curve has flattened (at mtry 5: 0.166 at 120 and 200, 0.167 at 350), so larger
+    leaves would add little. Larger mtry needs larger min_n: at mtry 10, R² rises from
+    0.148 at min_n 20 to 0.163 at 350. The two education codings tie (0.167 and 0.166).
+-   **The surface is flat at the top**: 9 of the 72 configurations are within 0.001 of
+    the best R² and 40 within 0.005. The 30 outer splits pick 13 different
+    configurations, all with mtry 4 to 7 and min_n 80 or more.
+-   **Interpretation**: like xgboost, the random forest does best with heavily
+    constrained trees (few candidate predictors per split, large leaves), and it lands
+    where xgboost did, about 0.015 below the linear model. Neither preregistered tree
+    algorithm finds structure that the glmnet misses. The v12 glmnet remains the ML
+    benchmark.

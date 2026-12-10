@@ -310,5 +310,28 @@ map(c("Model order", "Random forest order", "Random forest order, no demographic
 
 # Summary for the Report
 
-To be recorded after rendering. XGBoost order should reproduce `methods_xgboost.qmd`
-(informal 5.42, 0.031 below model order); if it does not, the folds have drifted.
+Recorded 2026-12-10, from the render of 2026-12-10. Differences are a minus b with 95%
+respondent bootstrap intervals.
+
+-   **The folds have not drifted**: XGBoost order reproduces `methods_xgboost.qmd`
+    exactly (informal 5.42, −0.031 [−0.048, −0.013] against model order; pooled 5.36),
+    as do model order (5.46 informal, 5.39 pooled), the fixed top three and the even
+    split.
+-   **Random forest order, informal**: held-out mean 5.44 (model order 5.46);
+    difference −0.019 [−0.037, −0.001]. An estimated 21.8% are worse off than under the
+    even split (model order 19.2%).
+-   **Random forest order, pooled**: 5.36; difference from model order −0.024 [−0.040,
+    −0.009]. Without demographics it is 5.37, −0.021 [−0.035, −0.007].
+-   **Against model order without tiers**: −0.020 [−0.039, −0.001] informal, −0.027
+    [−0.043, −0.011] pooled. As with xgboost, the mixed model orders tones better.
+-   **Against xgboost order**: +0.011 [0.002, 0.021] informal, +0.002 [−0.005, 0.010]
+    pooled. The random forest is the better of the two tree methods for informal
+    messages, but still below model order.
+-   **Demographics in the random forest** (with minus without): +0.004 [−0.003, 0.011]
+    informal, −0.004 [−0.010, 0.002] pooled. No clear effect either way.
+-   **Against the fixed top three**: +0.021 [0.012, 0.031] informal, +0.007 [−0.001,
+    0.016] pooled. The random forest nearly drops norms (1.8% of informal messages)
+    and acknowledging (0.7%), against 9.7% and 2.5% under model order.
+-   **Conclusion**: neither preregistered tree algorithm beats model order as an
+    assignment method, so `tree_order()` does not need to move into
+    `functions_assignment.R`.

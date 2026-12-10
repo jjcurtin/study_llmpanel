@@ -363,11 +363,35 @@ table(tone_levels[predict(full$tree, X_pref)]) / n
 
 # Summary for the Report
 
-To be recorded after rendering. Model order, fixed top three, mean-only and the even
-split should reproduce `finalist_methods.qmd` (informal model order 5.46); if they do
-not, the folds have drifted.
+Recorded 2026-12-10, from the render of 2026-12-10. Informal messages only. Differences
+are a minus b with 95% respondent bootstrap intervals.
 
--   Causal forest order: ___ (difference from model order ___ [___, ___]).
--   Policy tree + population order vs fixed top three: ___.
--   Policy tree (one tone) vs mean-only: ___.
--   The rule: ___; found in ___ of 30 folds.
+-   **The folds have not drifted**: model order (5.46), fixed top three (5.41),
+    mean-only (5.43) and the even split (5.26) match `finalist_methods.qmd`.
+-   **Causal forest order**: held-out mean 5.43; difference from model order −0.026
+    [−0.042, −0.010]. It beats the fixed top three by only +0.015 [0.003, 0.027], and an
+    estimated 23.5% are worse off than under the even split (model order 19.2%).
+    Dropping demographics changes nothing (−0.001 [−0.010, 0.007]).
+-   **Policy tree + population order vs fixed top three**: +0.016 [0.008, 0.023]
+    (5.43 against 5.41); against model order −0.025 [−0.042, −0.008].
+-   **Policy tree (one tone) vs mean-only**: +0.075 [0.041, 0.112] (5.51 against
+    5.43). It does not beat model order cut to one tone (5.54; −0.028 [−0.069, 0.013])
+    and is not clearly better than the causal forest's one tone (+0.035 [−0.003,
+    0.072]).
+-   **One tone against three**: model order (one tone) is higher than model order with
+    50/30/20 (+0.080 [0.043, 0.122]), but it leaves more people worse off (22.0% vs
+    19.2%; clearly worse off 7.0% vs 2.3%). Every one-tone method here has a wider
+    spread of gains than model order (SD 0.31 to 0.36 against 0.22).
+-   **The rule is not stable.** The 30 folds found 12 different rules. 17 split first
+    on value-affirmation preference (7 on norms, the rest on other preferences), and
+    the most common rule appeared in 8 folds. The full-sample tree splits on
+    value-affirmation preference: 3 or below gets legitimizing, 4 gets self-efficacy,
+    and 5 or above gets value affirmation (self-efficacy if acknowledging preference is
+    7). It gives 60% of people value affirmation, 35% self-efficacy and 5%
+    legitimizing. A rule that changes this much from fold to fold is not one to hand
+    to message designers.
+-   **The forest leans on norms preference**: in the full-sample forest it accounts for
+    0.67 of the split importance; no other covariate is above 0.07.
+-   **Conclusion**: aiming at the assignment decision directly does not beat model
+    order. The causal forest does about as well as the other machine-learning orders,
+    and the policy tree's rule is not stable enough to report as a finding.
