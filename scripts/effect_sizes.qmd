@@ -16,7 +16,7 @@ editor_options:
 
 Moved on 2026-11-17 from Section 6 of `followup_analyses.qmd` (now in `scripts/archive/`),
 with the setup it needs. The code is unchanged. Nothing here draws random numbers. Not
-reported in the capstone write-up. Not yet rendered on the real data.
+reported in the capstone write-up. Rendered on the real data on 2026-11-17 with no errors.
 
 ## Purpose
 

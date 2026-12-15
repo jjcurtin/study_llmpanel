@@ -14,8 +14,8 @@ editor_options:
 ## Code Status
 
 Working notebook of descriptive and inferential checks. Trimmed on 2026-11-17: sections that
-were copied into a report are now only in that report, listed below. Not yet rendered on the
-real data since the trim.
+were copied into a report are now only in that report, listed below. Rendered on the real data
+on 2026-11-17 with no errors, before the Preference Orderings section was added.
 
 -   `reports/report_style.qmd`: the overall formal vs. informal paired t-test, style ratings
     by formality preference group (including the formal-leaning group on its own),

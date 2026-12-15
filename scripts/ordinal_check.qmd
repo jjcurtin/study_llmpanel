@@ -15,7 +15,7 @@ editor_options:
 ## Code Status
 
 Written on 2026-11-17 for the critique in the roadmap ("The outcome is a single
-ordinal item near ceiling"). Not yet rendered on the real data. The ordinal models
+ordinal item near ceiling"). Rendered on the real data on 2026-11-17 with no errors. The ordinal models
 are slow: expect roughly 10 to 30 minutes in total, longer if a model needs a
 second optimizer. Requires the `ordinal` package.
 

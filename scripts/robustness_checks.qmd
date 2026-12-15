@@ -16,7 +16,7 @@ editor_options:
 
 Merged on 2026-11-17 from Part A of `robustness_analyses.qmd` and sections 1, 2 and 6 of
 `final_checks.qmd` (now in `scripts/archive/`). The code is unchanged. None of these
-sections draws random numbers. Not yet rendered on the real data.
+sections draws random numbers. Rendered on the real data on 2026-11-17 with no errors.
 
 ## Purpose
 

@@ -15,7 +15,7 @@ editor_options:
 ## Code Status
 
 Created 2026-11-26 for the capstone write-up (Section 7.9, "Who is worse off", and
-Section 8.1). Not yet rendered on the real data. It fits the model order method in each
+Section 8.1). Rendered on the real data on 2026-11-27 with no errors. It fits the model order method in each
 of the 30 training folds for two style settings, so expect several minutes.
 
 The methods, folds and seed match `finalist_methods.qmd`, so every held-out value here

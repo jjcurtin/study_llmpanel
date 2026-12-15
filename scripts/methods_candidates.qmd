@@ -18,7 +18,7 @@ Merged on 2026-11-17 from `candidate_methods.qmd`, sections 3 to 5 of `final_che
 and Part B of `robustness_analyses.qmd` (now in `scripts/archive/`). The code is
 unchanged apart from object names that would otherwise clash, and each section that
 draws random numbers re-sets the seed so its results match the original script exactly.
-Not yet rendered on the real data.
+Rendered on the real data with no errors (last full render 2026-11-26).
 
 2026-11-22: Sections 14 to 23 (the model order method and its tests) moved here from
 `model_order_methods.qmd`. They add roughly an hour to a full render (many mixed-model
