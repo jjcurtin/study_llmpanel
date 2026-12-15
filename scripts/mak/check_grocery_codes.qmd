@@ -20,16 +20,18 @@ match *and* typed as a grocery store or supermarket. This script recomputes both
 automated flags from the saved geocoding output and cross-tabulates them against the
 codes.
 
-It uses `grocer_gps_510.rds` (the full geocode output for the 510 eligible answers, in
-the repository root) and `gps_info.csv` (one row per answer with its code). The two are
+It uses `grocer_gps_510.rds` (the full geocode output for the 510 eligible answers) and
+`gps_info.csv` (one row per answer with its code), both in `data_processed`. The two are
 assumed to be in the same order; the alignment check below tests that.
 
 # Setup
 ```{r}
 library(tidyverse)
+source("https://raw.githubusercontent.com/jjcurtin/lab_support/main/format_path.R")
 
-gps <- readRDS(here::here("grocer_gps_510.rds"))
-info <- read_csv(here::here("gps_info.csv"), show_col_types = FALSE)
+path_processed <- format_path("llmpanel/data_processed")
+gps <- readRDS(here::here(path_processed, "grocer_gps_510.rds"))
+info <- read_csv(here::here(path_processed, "gps_info.csv"), show_col_types = FALSE)
 
 c(geocode_results = length(gps), answers = nrow(info))
 stopifnot(length(gps) == nrow(info))
