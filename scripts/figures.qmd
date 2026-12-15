@@ -288,7 +288,7 @@ fig4 <- fig4_data |>
   ggplot(aes(x = held_out_mean, y = method, colour = kind)) +
   geom_segment(aes(x = 5.15, xend = held_out_mean, yend = method), colour = "grey85") +
   geom_point(size = 3) +
-  geom_text(aes(label = sprintf("%.2f", held_out_mean)), hjust = -0.4, size = 3,
+  geom_text(aes(label = formatC(signif(held_out_mean, 3), format = "f", digits = 2)), hjust = -0.4, size = 3,
             show.legend = FALSE) +
   facet_wrap(~styles) +
   scale_colour_manual(values = c("Reference" = "grey50",

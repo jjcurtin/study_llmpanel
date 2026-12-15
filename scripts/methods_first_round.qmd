@@ -249,8 +249,8 @@ worst_tone_counts <- tone_means |>
 worst_tone_counts
 ```
 
-Here we see ~18% of respondents are receiving their worst-case tone with the
-mean-only method. This is quite problematic if we consider almost 1/5 users
+Here we see 11.1% of respondents are receiving their worst-case tone with the
+mean-only method (self-efficacy is their lowest-rated tone). This is problematic if we consider about 1 in 9 users
 being disadvantaged as much as possible. We are also sacrificing all variability
 with this approach, which raises our concern about helpfulness declining even
 among those who most preferred the mean format.

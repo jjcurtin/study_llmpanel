@@ -88,7 +88,7 @@ fmt_p <- \(p) if_else(p < .001, "< .001", sub("^0", "", sprintf("%.3f", p)))
 ```
 
 **Code status:** runs. The written conclusions below describe the render of
-2026-11-16 (n = 424). If the data or exclusions change, re-check them against
+2026-12-10 (n = 424). If the data or exclusions change, re-check them against
 the tables.
 
 # Question
